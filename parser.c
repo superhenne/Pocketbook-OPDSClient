@@ -160,10 +160,10 @@ static void GetAuthorName(xmlNodePtr parent, char *out, int max_len) {
     }
 }
 
+// Appends the entries of the feed to current_entries: long lists come in several parts
 int ParseOPDSFeed(const char *xml_data, const char *base_url) {
     if (!xml_data) return -1;
     
-    entry_count = 0;
     next_page_url[0] = '\0';
     current_search_url[0] = '\0';
     current_feed_title[0] = '\0';
@@ -292,7 +292,8 @@ int ParseOPDSFeed(const char *xml_data, const char *base_url) {
                         if (rel && strstr(rel, "thumbnail")) {
                             ResolveURL(doc, child, base_url, href, e->thumb_url, MAX_STR_LEN);
                         } 
-                        if (rel && strstr(rel, "image")) {
+                        // ".../image/thumbnail" is the small one, not the cover
+                        else if (rel && strstr(rel, "image")) {
                             ResolveURL(doc, child, base_url, href, e->cover_url, MAX_STR_LEN);
                         }
                     }

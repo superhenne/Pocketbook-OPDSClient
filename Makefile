@@ -5,7 +5,7 @@ SYSROOT = $(SDK_PATH)/arm-obreey-linux-gnueabi/sysroot
 CC = $(SDK_PATH)/bin/arm-obreey-linux-gnueabi-gcc
 
 APP_NAME = OPDSClient.app
-SRC = main.c network.c parser.c ui.c
+SRC = main.c network.c parser.c ui.c library.c ondevice.c calibre.c
 OBJ = $(SRC:.c=.o)
 
 # LDFLAGS: Changed -lft2 to -lfreetype
