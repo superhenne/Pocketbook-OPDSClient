@@ -160,10 +160,10 @@ static void GetAuthorName(xmlNodePtr parent, char *out, int max_len) {
     }
 }
 
+// Appends the entries of the feed to current_entries: long lists come in several parts
 int ParseOPDSFeed(const char *xml_data, const char *base_url) {
     if (!xml_data) return -1;
     
-    entry_count = 0;
     next_page_url[0] = '\0';
     current_search_url[0] = '\0';
     current_feed_title[0] = '\0';
