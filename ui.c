@@ -41,6 +41,18 @@ int current_page = 0;
 
 char last_loaded_url[MAX_STR_LEN] = {0};
 static int load_state = 0; // Catalog: 0 = loaded, 1 = loading, -1 = failed
+
+// Categories of the server's start page (Newest, Authors, ...), shown as tabs above
+// the books. If there are too many, the last tab "More" lists all of them.
+#define MAX_TABS 6
+typedef struct { char label[64]; char url[MAX_STR_LEN]; } CatalogTab;
+static CatalogTab tabs[MAX_TABS];
+static int tab_count = 0;
+static int active_tab = 0;
+static int start_tab = -1; // Tab shown at startup, -1 = the start page itself
+static char root_search_url[MAX_STR_LEN] = {0};
+static int root_is_opensearch = 0;
+
 static int saved_format = -1; // Format of the open book that was just downloaded
 
 extern void LogDebug(const char *msg);
@@ -58,6 +70,7 @@ void DrawButton(int x, int y, int w, int h, const char *text, int is_dark);
 void Repaint();
 void LoadCatalog(const char *url);
 void GoBackInHierarchy();
+static int TabBarHeight();
 void FetchThumbnailsForPage();
 void ManageImageCache(); 
 void JIT_DecodePageThumbnails(); 
@@ -427,12 +440,6 @@ void GoBackInHierarchy() {
     }
 }
 
-void OpenCatalogRoot() {
-    strncpy(current_host, server.url, MAX_STR_LEN - 1);
-    nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0;
-    LoadCatalog(server.url);
-}
-
 void StripHTML(char *src) {
     if (!src || strlen(src) == 0) return;
 
@@ -650,7 +657,7 @@ void FetchThumbnailsForPage() {
     int hh = sys_height / 14, gap = sys_height / 60;
     int row_h = sys_height / 13;
     int footer_y = sys_height - row_h - 10;
-    int list_start_y = hh + gap;
+    int list_start_y = hh + TabBarHeight() + gap;
     int list_avail_h = (footer_y - 55) - list_start_y;
     int dynamic_row_h = list_avail_h / entries_per_page;
     int icon_h = dynamic_row_h - 10, book_w = (int)(icon_h / 1.4);
@@ -676,7 +683,8 @@ void FetchThumbnailsForPage() {
     }
 }
 
-void LoadCatalog(const char *url) {
+// Downloads a feed into current_entries without drawing the result
+static int FetchEntries(const char *url) {
     // Remember the target first, so that "Try Again" works after a failure
     if (url != last_loaded_url) {
         strncpy(last_loaded_url, url, MAX_STR_LEN - 1);
@@ -688,8 +696,7 @@ void LoadCatalog(const char *url) {
     if (EnsureNetwork() != 0) {
         entry_count = 0;
         load_state = -1;
-        Repaint();
-        return; 
+        return -1; 
     }
 
     EnsureDirectories(); LoadStockIcons(); FreeListThumbs(); 
@@ -704,48 +711,159 @@ void LoadCatalog(const char *url) {
     DrawTextRect(0, (hh/2)-20, sys_width, 40, "Connecting...", ALIGN_CENTER);
     PartialUpdate(0, 0, sys_width, hh);
     
+    entry_count = 0; 
     struct MemoryStruct chunk;
-    if (FetchFeed(last_loaded_url, server.user, server.pass, &chunk) == 0) {
-        memset(current_entries, 0, sizeof(OPDSEntry) * MAX_ENTRIES);
-        entry_count = 0; 
- 
-        ParseOPDSFeed(chunk.memory, last_loaded_url);
-        free(chunk.memory);
- 
-        StripHTML(current_feed_title);
-        for (int i = 0; i < entry_count; i++) {
-            StripHTML(current_entries[i].title);
-            StripHTML(current_entries[i].author);
-            StripHTML(current_entries[i].summary);
-            SeparateTags(current_entries[i].summary); 
-        }
-
-        load_state = 0;
-        
-        if (jump_target_page >= 0) {
-            current_page = jump_target_page;
-            int entries_per_page = GetCatalogRows();
-            int max_p = (entry_count > 0) ? ((entry_count - 1) / entries_per_page) : 0;
-            if (current_page > max_p) current_page = max_p;
-            jump_target_page = -1;
-        } else if (return_to_last_page) {
-            int entries_per_page = GetCatalogRows();
-            current_page = (entry_count > 0) ? ((entry_count - 1) / entries_per_page) : 0;
-            return_to_last_page = 0;
-        } else { 
-            current_page = 0; 
-        }
-
-        JIT_DecodePageThumbnails();
-        Repaint(); 
-        FetchThumbnailsForPage();
-    } else { 
-        entry_count = 0; 
+    if (FetchFeed(last_loaded_url, server.user, server.pass, &chunk) != 0) {
         load_state = -1;
-        Repaint();
+        return -1;
+    }
+    memset(current_entries, 0, sizeof(OPDSEntry) * MAX_ENTRIES);
+    ParseOPDSFeed(chunk.memory, last_loaded_url);
+    free(chunk.memory);
+ 
+    StripHTML(current_feed_title);
+    for (int i = 0; i < entry_count; i++) {
+        StripHTML(current_entries[i].title);
+        StripHTML(current_entries[i].author);
+        StripHTML(current_entries[i].summary);
+        SeparateTags(current_entries[i].summary); 
+    }
+    load_state = 0;
+    return 0;
+}
+
+static void ShowEntries() {
+    if (jump_target_page >= 0) {
+        current_page = jump_target_page;
+        int entries_per_page = GetCatalogRows();
+        int max_p = (entry_count > 0) ? ((entry_count - 1) / entries_per_page) : 0;
+        if (current_page > max_p) current_page = max_p;
+        jump_target_page = -1;
+    } else if (return_to_last_page) {
+        int entries_per_page = GetCatalogRows();
+        current_page = (entry_count > 0) ? ((entry_count - 1) / entries_per_page) : 0;
+        return_to_last_page = 0;
+    } else { 
+        current_page = 0; 
     }
 
+    JIT_DecodePageThumbnails();
+    Repaint(); 
+    FetchThumbnailsForPage();
     ManageImageCache();
+}
+
+void LoadCatalog(const char *url) {
+    if (FetchEntries(url) == 0) ShowEntries();
+    else Repaint();
+}
+
+// --- Category Tabs ---
+static int TabBarHeight() { return tab_count > 0 ? sys_height / 20 : 0; }
+
+static void OpenTab(int index) {
+    active_tab = index;
+    nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0;
+    return_to_last_page = 0; jump_target_page = -1;
+    LoadCatalog(tabs[index].url);
+}
+
+// Sort order of a category: 0 = newest books, then the most common ones, 5 = other.
+// Titles depend on the server's language, so its known addresses are checked first.
+// Calibre's own server uses hex names there: 4f6e6577657374 is "Onewest".
+static int CategoryRank(const OPDSEntry *e) {
+    static const char *names[5][8] = {
+        {"4f6e6577657374", "newest", "recent", "neueste", "neu ", "zuletzt", "k\xC3\xBCrzlich", NULL},
+        {"4e617574686f7273", "author", "autor", NULL},
+        {"4f7469746c65", "title", "titel", "alphabet", NULL},
+        {"4e736572696573", "series", "serie", "reihe", NULL},
+        {"4e74616773", "tags", "categor", "kategor", "schlagw", NULL},
+    };
+    // Last part of the address, without parameters
+    char path[MAX_STR_LEN], title[MAX_STR_LEN];
+    snprintf(path, sizeof(path), "%s", e->nav_url);
+    path[strcspn(path, "?")] = '\0';
+    char *segment = strrchr(path, '/');
+    segment = segment ? segment + 1 : path;
+    snprintf(title, sizeof(title), "%s", e->title);
+    for (int i = 0; segment[i]; i++) segment[i] = tolower((unsigned char)segment[i]);
+    for (int i = 0; title[i]; i++) title[i] = tolower((unsigned char)title[i]);
+
+    if (strcmp(segment, "new") == 0 || strcmp(title, "neu") == 0) return 0; // Calibre-Web: /opds/new
+    for (int rank = 0; rank < 5; rank++) {
+        for (int i = 0; names[rank][i]; i++) {
+            if (strstr(segment, names[rank][i]) || strstr(title, names[rank][i])) return rank;
+        }
+    }
+    return 5;
+}
+
+// Builds the tabs from the start page in current_entries. Returns 1 if the first tab
+// shows the newest books.
+static int BuildTabs() {
+    tab_count = 0;
+    int total = 0, has_newest = 0;
+    for (int i = 0; i < entry_count; i++) {
+        if (current_entries[i].is_book) return 0; // Not a start page with categories
+        if (current_entries[i].nav_url[0]) total++;
+    }
+    int limit = (total > MAX_TABS) ? MAX_TABS - 1 : total;
+
+    for (int rank = 0; rank <= 5; rank++) {
+        for (int i = 0; i < entry_count && tab_count < limit; i++) {
+            OPDSEntry *e = &current_entries[i];
+            if (!e->nav_url[0] || CategoryRank(e) != rank) continue;
+            if (rank == 0) has_newest = 1;
+
+            // Calibre calls them "By Authors" / "Nach Autoren"
+            const char *label = e->title;
+            if (strncmp(label, "By ", 3) == 0) label += 3;
+            else if (strncmp(label, "Nach ", 5) == 0) label += 5;
+            snprintf(tabs[tab_count].label, sizeof(tabs[0].label), "%.60s", label);
+            strcpy(tabs[tab_count].url, e->nav_url);
+            tab_count++;
+        }
+    }
+    if (total > limit) {
+        strcpy(tabs[tab_count].label, "More");
+        strcpy(tabs[tab_count].url, server.url);
+        tab_count++;
+    }
+    return has_newest;
+}
+
+// Reads the server's start page and opens the newest books
+void OpenCatalogRoot() {
+    strncpy(current_host, server.url, MAX_STR_LEN - 1);
+    nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0;
+    return_to_last_page = 0; jump_target_page = -1;
+    tab_count = 0; active_tab = start_tab = -1;
+    root_search_url[0] = '\0';
+
+    if (FetchEntries(server.url) != 0) { Repaint(); return; }
+
+    // Book lists do not always repeat the search address
+    strcpy(root_search_url, current_search_url);
+    root_is_opensearch = is_opensearch_url;
+
+    if (BuildTabs()) { start_tab = 0; OpenTab(0); return; }
+    if (tab_count > 0 && strcmp(tabs[tab_count - 1].url, server.url) == 0) active_tab = start_tab = tab_count - 1;
+    ShowEntries();
+}
+
+static void DrawTabBar() {
+    if (tab_count == 0) return;
+    int y = sys_height / 14, h = TabBarHeight(), size = sys_width / 42;
+    if (size < 18) size = 18;
+    for (int i = 0; i < tab_count; i++) {
+        int x = sys_width * i / tab_count, w = sys_width * (i + 1) / tab_count - x;
+        int active = (i == active_tab);
+        FillArea(x, y, w, h, active ? 0xFFFFFF : 0xDDDDDD);
+        DrawRect(x, y, w, h, 0x000000);
+        if (active) FillArea(x, y + h - 8, w, 8, 0x000000);
+        SetTextFont(size, 0x000000);
+        DrawTextRect(x + 6, y + (h - size * 5 / 4) / 2, w - 12, size * 5 / 4, tabs[i].label, ALIGN_CENTER | DOTS);
+    }
 }
 
 void URLEncode(const char *src, char *dest) {
@@ -769,6 +887,10 @@ static char search_input_buffer[256] = {0};
 void PerformSearch(char *text) {
     if (!text || strlen(text) == 0) { Repaint(); return; }
 
+    if (strlen(current_search_url) == 0) {
+        strcpy(current_search_url, root_search_url);
+        is_opensearch_url = root_is_opensearch;
+    }
     if (strlen(current_search_url) == 0) {
         Message(ICON_ERROR, "Not Supported", "This OPDS server does not provide a search link.", 2000);
         Repaint(); return;
@@ -989,8 +1111,9 @@ void DrawBrowsingView() {
     DrawHeaderButton(l.left_x, &l, at_root ? "Exit" : "Back");
     DrawHeaderButton(l.search_x, &l, "Search");
     DrawHeaderButton(l.right_x, &l, at_root ? "Settings" : "Home");
+    DrawTabBar();
 
-    int list_start_y = hh + gap;
+    int list_start_y = hh + TabBarHeight() + gap;
     int list_avail_h = (footer_y - 55) - list_start_y;
     int dynamic_row_h = list_avail_h / entries_per_page;
     int y = list_start_y; 
@@ -1160,7 +1283,9 @@ void HandleBrowsingTouch(int x, int y) {
             OpenKeyboard("Search Catalog:", search_input_buffer, 255, 0, PerformSearch);
         } else if (x >= l.right_x) { 
             FlashArea(l.right_x, l.btn_y, l.btn_w, l.btn_h);
-            if (at_root) OpenSettings(); else OpenCatalogRoot();
+            if (at_root) OpenSettings();
+            else if (start_tab >= 0) OpenTab(start_tab);
+            else OpenCatalogRoot();
         } else if (x <= l.left_x + l.btn_w) { 
             FlashArea(l.left_x, l.btn_y, l.btn_w, l.btn_h);
             GoBackInHierarchy(); 
@@ -1168,10 +1293,20 @@ void HandleBrowsingTouch(int x, int y) {
         return;
     }
 
+    if (y <= hh + TabBarHeight()) {
+        int i = x * tab_count / sys_width;
+        if (i >= 0 && i < tab_count) {
+            FlashArea(sys_width * i / tab_count, hh, sys_width / tab_count, TabBarHeight());
+            OpenTab(i);
+        }
+        return;
+    }
+
     if (load_state != 0) {
         if (load_state == -1 && y >= sys_height / 2 && y <= sys_height / 2 + row_h) {
             FlashArea(sys_width / 4, sys_height / 2, sys_width / 2, row_h);
-            LoadCatalog(last_loaded_url);
+            if (strcmp(last_loaded_url, server.url) == 0 && tab_count == 0) OpenCatalogRoot();
+            else LoadCatalog(last_loaded_url);
         }
         return;
     }
@@ -1201,7 +1336,7 @@ void HandleBrowsingTouch(int x, int y) {
         return;
     }
     
-    int list_start_y = hh + gap;
+    int list_start_y = hh + TabBarHeight() + gap;
     int list_avail_h = (footer_y - 55) - list_start_y;
     int dynamic_row_h = list_avail_h / entries_per_page;
     int start = current_page * entries_per_page, ly = list_start_y;

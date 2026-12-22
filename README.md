@@ -6,7 +6,7 @@ An OPDS catalog client built in C for PocketBook e-readers. It connects to one O
 
 * **E-Ink Optimized UI:** Built with `libinkview`. Includes visual touch feedback (screen inversion) for button presses and interactions.
 * **Native Dark Mode Support:** Seamlessly integrates with PocketBook's system-wide Dark Mode (Firmware 6.8+). Book covers are intelligently processed so they retain their original colors while the rest of the interface inverts perfectly.
-* **One Server, No Menus:** The app opens your catalog right away. On first start it asks for the server address; later you find it under *Settings* at the top level of the catalog.
+* **One Server, No Menus:** The app starts with the newest books. The catalog's other categories (authors, title, series, tags, ...) are tabs above the book list; *More* lists all of them. On first start it asks for the server address; later you find it under *Settings* at the top level of the catalog.
 * **Customizable Layout:** Adjust the catalog view to display between 4 and 10 rows per page in the settings. Fonts, thumbnails, and touch targets scale dynamically.
 * **Configuration File:** Settings are stored as text in `/mnt/ext1/applications/OPDSClient/opds_client.cfg`. The server list of v1.0 is migrated automatically: the app keeps the server with "calibre" in its name or address, otherwise the first one with a login, otherwise the first one. The old file is kept as `opds_client_old.cfg`.
 * **Embedded Assets:** Icons are compiled directly into the binary, requiring no external image files for the base UI. Line-art icons smoothly adapt to Dark Mode.
@@ -35,7 +35,7 @@ The application supports both touchscreen input and hardware button navigation.
 
 ### Touchscreen Controls
 * **Visual Feedback:** Tapping a book or folder will invert the row color to indicate the touch was registered while the network request processes.
-* **Header Navigation:** *Exit* and *Settings* are shown at the top level of the catalog, *Back* and *Home* everywhere below.
+* **Header Navigation:** *Exit* and *Settings* are shown at the top level of each tab, *Back* and *Home* (newest books) everywhere below.
 
 ### Hardware Button Mappings
 
