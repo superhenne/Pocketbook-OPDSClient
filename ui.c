@@ -218,64 +218,72 @@ unsigned long hash_str(const char *str) {
     return hash;
 }
 
+// Copies an RGB image into an InkView bitmap. If it is larger than max_w x max_h, it is
+// scaled to exactly that size by averaging pixels. That is much sharper than letting
+// InkView stretch it, and needs far less memory. 0 = keep the size.
+static ibitmap *CreateBitmap(const unsigned char *img, int width, int height, int max_w, int max_h) {
+    int w = width, h = height;
+    if (max_w > 0 && max_h > 0 && width >= max_w && height >= max_h) { w = max_w; h = max_h; }
+
+    int scanline = (w * 3 + 3) & ~3; 
+    ibitmap *bm = (ibitmap *)malloc(sizeof(ibitmap) + scanline * h);
+    if (!bm) return NULL;
+    bm->width = w; 
+    bm->height = h; 
+    bm->depth = 24; 
+    bm->scanline = scanline;
+
+    for (int y = 0; y < h; y++) {
+        unsigned char *dst = (unsigned char *)bm->data + y * scanline;
+        int y0 = (long long)y * height / h, y1 = (long long)(y + 1) * height / h;
+        for (int x = 0; x < w; x++) {
+            int x0 = (long long)x * width / w, x1 = (long long)(x + 1) * width / w;
+            unsigned long long sum[3] = {0};
+            for (int sy = y0; sy < y1; sy++) {
+                const unsigned char *src = img + ((size_t)sy * width + x0) * 3;
+                for (int sx = x0; sx < x1; sx++, src += 3) { sum[0] += src[0]; sum[1] += src[1]; sum[2] += src[2]; }
+            }
+            unsigned int count = (y1 - y0) * (x1 - x0);
+            for (int c = 0; c < 3; c++) dst[x * 3 + c] = (sum[c] + count / 2) / count;
+        }
+    }
+    return bm;
+}
+
 ibitmap* LoadCoverSTB_Memory(const unsigned char *buffer, int len) {
     int width, height, channels;
     unsigned char *img = stbi_load_from_memory(buffer, len, &width, &height, &channels, 3);
     if (!img) return NULL;
-
-    int scanline = (width * 3 + 3) & ~3; 
-    int data_size = scanline * height;
-
-    ibitmap *bm = (ibitmap *)malloc(sizeof(ibitmap) + data_size);
-    if (!bm) { stbi_image_free(img); return NULL; }
-
-    bm->width = width; 
-    bm->height = height; 
-    bm->depth = 24; 
-    bm->scanline = scanline;
-
-    unsigned char *dst = (unsigned char *)bm->data;
-    for (int y = 0; y < height; y++) {
-        unsigned char *src_row = img + (y * width * 3);
-        unsigned char *dst_row = dst + (y * scanline);
-        for (int x = 0; x < width; x++) {
-            dst_row[x * 3 + 0] = src_row[x * 3 + 0]; 
-            dst_row[x * 3 + 1] = src_row[x * 3 + 1]; 
-            dst_row[x * 3 + 2] = src_row[x * 3 + 2]; 
-        }
-    }
+    ibitmap *bm = CreateBitmap(img, width, height, 0, 0);
     stbi_image_free(img);
     return bm;
 }
 
-ibitmap* LoadCoverSTB(const char *path) {
+ibitmap* LoadCoverSTB(const char *path, int max_w, int max_h) {
     int width, height, channels;
     unsigned char *img = stbi_load(path, &width, &height, &channels, 3);
     if (!img) return NULL;
-
-    int scanline = (width * 3 + 3) & ~3; 
-    int data_size = scanline * height;
-
-    ibitmap *bm = (ibitmap *)malloc(sizeof(ibitmap) + data_size);
-    if (!bm) { stbi_image_free(img); return NULL; }
-
-    bm->width = width; 
-    bm->height = height; 
-    bm->depth = 24; 
-    bm->scanline = scanline;
-
-    unsigned char *dst = (unsigned char *)bm->data;
-    for (int y = 0; y < height; y++) {
-        unsigned char *src_row = img + (y * width * 3);
-        unsigned char *dst_row = dst + (y * scanline);
-        for (int x = 0; x < width; x++) {
-            dst_row[x * 3 + 0] = src_row[x * 3 + 0]; 
-            dst_row[x * 3 + 1] = src_row[x * 3 + 1]; 
-            dst_row[x * 3 + 2] = src_row[x * 3 + 2]; 
-        }
-    }
+    ibitmap *bm = CreateBitmap(img, width, height, max_w, max_h);
     stbi_image_free(img);
     return bm;
+}
+
+// Loads a cover from the cache or from the server, sharp enough for a w x h area of the
+// screen. 0 x 0 = take the image as the server offers it (small, for the book list).
+static ibitmap *LoadCover(const char *url, int w, int h, int cache_only) {
+    if (strlen(url) <= 10) return NULL;
+
+    // Calibre's thumbnails are only 60x80 by default. Ask for what we need, and a bit
+    // more, because covers do not have exactly the shape of the area.
+    char sized_url[MAX_STR_LEN + 32], path[MAX_STR_LEN];
+    if (w > 0 && strstr(url, "/get/thumb/")) snprintf(sized_url, sizeof(sized_url), "%s%csz=%dx%d", url, strchr(url, '?') ? '&' : '?', w * 3 / 2, h * 3 / 2);
+    else snprintf(sized_url, sizeof(sized_url), "%s", url);
+    snprintf(path, sizeof(path), "%scache_%lu.jpg", IMAGES_DIR, hash_str(sized_url));
+
+    if (access(path, F_OK) != 0) {
+        if (cache_only || DownloadImage(sized_url, path, server.user, server.pass) != 0) return NULL;
+    }
+    return LoadCoverSTB(path, w, h);
 }
 
 // Check mark: this book is already on the reader
@@ -641,56 +649,39 @@ void JumpToPageCallback(char *text) {
     }
 }
 
+typedef struct { int row_h, icon_h, book_w, first_y; } ListLayout;
+
+static ListLayout GetListLayout() {
+    ListLayout l;
+    int footer_y = sys_height - sys_height / 13 - 10;
+    l.first_y = sys_height / 14 + TabBarHeight() + sys_height / 60;
+    l.row_h = ((footer_y - 55) - l.first_y) / GetCatalogRows();
+    l.icon_h = l.row_h - 10;
+    l.book_w = (int)(l.icon_h / 1.4);
+    return l;
+}
+
 void JIT_DecodePageThumbnails() {
     if (!server.fetch_thumbs) return;
     int entries_per_page = GetCatalogRows();
     int start = current_page * entries_per_page;
-    int end = start + entries_per_page;
-    if (end > entry_count) end = entry_count;
-
-    for (int i = start; i < end; i++) {
-        if (current_entries[i].is_book && !list_thumbs[i] && strlen(current_entries[i].thumb_url) > 10) {
-            char t_path[MAX_STR_LEN];
-            snprintf(t_path, sizeof(t_path), "%scache_%lu.jpg", IMAGES_DIR, hash_str(current_entries[i].thumb_url));
-            struct stat st;
-            if (stat(t_path, &st) == 0) list_thumbs[i] = LoadCoverSTB(t_path);
-        }
+    for (int i = start; i < start + entries_per_page && i < entry_count; i++) {
+        if (current_entries[i].is_book && !list_thumbs[i]) list_thumbs[i] = LoadCover(current_entries[i].thumb_url, 0, 0, 1);
     }
 }
 
 void FetchThumbnailsForPage() {
     if (!server.fetch_thumbs) return;
+    ListLayout l = GetListLayout();
     int entries_per_page = GetCatalogRows();
     int start = current_page * entries_per_page;
-    int end = start + entries_per_page;
-    if (end > entry_count) end = entry_count;
-
-    int hh = sys_height / 14, gap = sys_height / 60;
-    int row_h = sys_height / 13;
-    int footer_y = sys_height - row_h - 10;
-    int list_start_y = hh + TabBarHeight() + gap;
-    int list_avail_h = (footer_y - 55) - list_start_y;
-    int dynamic_row_h = list_avail_h / entries_per_page;
-    int icon_h = dynamic_row_h - 10, book_w = (int)(icon_h / 1.4);
-
-    for (int i = start; i < end; i++) {
-        if (list_thumbs[i]) continue;
-        if (current_entries[i].is_book && strlen(current_entries[i].thumb_url) > 10) {
-            char t_path[MAX_STR_LEN];
-            snprintf(t_path, sizeof(t_path), "%scache_%lu.jpg", IMAGES_DIR, hash_str(current_entries[i].thumb_url));
-
-            struct stat st;
-            if (stat(t_path, &st) == 0 || DownloadImage(current_entries[i].thumb_url, t_path, server.user, server.pass) == 0) {
-                list_thumbs[i] = LoadCoverSTB(t_path);
-                if (list_thumbs[i]) {
-                    int row_index = i - start;
-                    int y_pos = list_start_y + (row_index * dynamic_row_h);
-                    int icon_y = y_pos + 5, b_x = 20 + ((icon_h - book_w) / 2);
-                    DrawSmartBitmap(b_x, icon_y, book_w, icon_h, list_thumbs[i], STRETCH, 1);
-                    PartialUpdate(b_x, icon_y, book_w, icon_h);
-                }
-            }
-        }
+    for (int i = start; i < start + entries_per_page && i < entry_count; i++) {
+        if (list_thumbs[i] || !current_entries[i].is_book) continue;
+        list_thumbs[i] = LoadCover(current_entries[i].thumb_url, 0, 0, 0);
+        if (!list_thumbs[i]) continue;
+        int x = 20 + ((l.icon_h - l.book_w) / 2), y = l.first_y + (i - start) * l.row_h + 5;
+        DrawSmartBitmap(x, y, l.book_w, l.icon_h, list_thumbs[i], STRETCH, 1);
+        PartialUpdate(x, y, l.book_w, l.icon_h);
     }
 }
 
@@ -1393,14 +1384,11 @@ void HandleBrowsingTouch(int x, int y) {
                 page_stack_ptr = 0; current_global_offset = 0; return_to_last_page = 0; LoadCatalog(e->nav_url);
             } else if (e->is_book) {
                 selected_entry_index = i; UnloadGlobalCover();
-                if (strlen(e->cover_url) > 10) {
-                    char c_path[MAX_STR_LEN]; snprintf(c_path, sizeof(c_path), "%scache_%lu.jpg", IMAGES_DIR, hash_str(e->cover_url));
-                    if (EnsureNetwork() == 0) {
-                        struct stat st; 
-                        if (stat(c_path, &st) == 0 || DownloadImage(e->cover_url, c_path, server.user, server.pass) == 0) {
-                            current_cover_bmp = LoadCoverSTB(c_path);
-                        }
-                    }
+                if (EnsureNetwork() == 0) {
+                    int thumb_w = sys_width / 3, thumb_h = (int)(thumb_w * 1.4); // As in DrawBookDetails
+                    // Calibre can scale for us, which is faster than loading the original
+                    const char *url = strstr(e->thumb_url, "/get/thumb/") ? e->thumb_url : e->cover_url;
+                    current_cover_bmp = LoadCover(url, thumb_w, thumb_h, 0);
                 }
                 summary_scroll_y = 0; current_state = STATE_BOOK_DETAILS; Repaint();
             } 

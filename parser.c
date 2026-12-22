@@ -292,7 +292,8 @@ int ParseOPDSFeed(const char *xml_data, const char *base_url) {
                         if (rel && strstr(rel, "thumbnail")) {
                             ResolveURL(doc, child, base_url, href, e->thumb_url, MAX_STR_LEN);
                         } 
-                        if (rel && strstr(rel, "image")) {
+                        // ".../image/thumbnail" is the small one, not the cover
+                        else if (rel && strstr(rel, "image")) {
                             ResolveURL(doc, child, base_url, href, e->cover_url, MAX_STR_LEN);
                         }
                     }
