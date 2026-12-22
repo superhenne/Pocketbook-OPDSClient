@@ -28,9 +28,10 @@ ibitmap *list_thumbs[MAX_ENTRIES] = {NULL};
 // Navigation tracking
 #define MAX_NAV_STACK 32
 char nav_stack[MAX_NAV_STACK][MAX_STR_LEN];
+char nav_titles[MAX_NAV_STACK][128]; // What was opened at each level, e.g. the author
 int nav_stack_ptr = 0;
 
-#define MAX_PAGE_STACK 16
+#define MAX_PAGE_STACK 256
 char page_stack[MAX_PAGE_STACK][MAX_STR_LEN];
 int page_offset_stack[MAX_PAGE_STACK];
 int page_stack_ptr = 0;
@@ -52,7 +53,9 @@ static int active_tab = 0;
 static int start_tab = -1; // Tab shown at startup, -1 = the start page itself
 static char root_search_url[MAX_STR_LEN] = {0};
 static int root_is_opensearch = 0;
-static int can_filter = 0; // Calibre's own server: offer "All | Unread"
+static int can_filter = 0; // Calibre's own server: offer sorting and "All | Unread"
+static SortOrder book_order = SORT_NATURAL; // Chosen by the user, until another tab is opened
+static int categories_reversed = 0;         // The same for lists of authors, series, ...
 
 
 extern void LogDebug(const char *msg);
@@ -447,6 +450,14 @@ void UnloadGlobalCover() {
     if (current_cover_bmp) { free(current_cover_bmp); current_cover_bmp = NULL; } 
 }
 
+static void PushNavigation(const char *title) {
+    if (nav_stack_ptr >= MAX_NAV_STACK) return;
+    strncpy(nav_stack[nav_stack_ptr], last_loaded_url, MAX_STR_LEN - 1);
+    nav_stack[nav_stack_ptr][strcspn(nav_stack[nav_stack_ptr], "#")] = '\0';
+    snprintf(nav_titles[nav_stack_ptr], sizeof(nav_titles[0]), "%s", title);
+    nav_stack_ptr++;
+}
+
 void GoBackInHierarchy() {
     if (nav_stack_ptr > 0) {
         nav_stack_ptr--; 
@@ -735,6 +746,26 @@ static void AddFeed(char *xml, const char *url) {
     if (filter) total_results = 0; // Counts the hidden books, too
 }
 
+// Loads the next screens of a book list in the chosen order
+static int FetchSortedBooks(const char *url, int offset) {
+    int count = server.catalog_rows * 3; // Whole screens, and not more than Calibre sends at once
+    char feed_url[MAX_STR_LEN * 2];
+    int total = GetSortedFeed(url, book_order, offset, count, feed_url, sizeof(feed_url));
+    if (total < 0) return -1;
+
+    next_page_url[0] = '\0';
+    if (offset < total) {
+        struct MemoryStruct chunk;
+        if (FetchFeed(feed_url, server.user, server.pass, &chunk) != 0) return -1;
+        AddFeed(chunk.memory, feed_url);
+        ApplySortedOrder(offset);
+        next_page_url[0] = '\0';
+    }
+    if (offset + count < total) snprintf(next_page_url, MAX_STR_LEN, "%s#%d", url, offset + count);
+    total_results = total;
+    return 0;
+}
+
 // Downloads a feed into current_entries without drawing the result
 static int FetchEntries(const char *url) {
     // Remember the target first, so that "Try Again" works after a failure
@@ -764,20 +795,45 @@ static int FetchEntries(const char *url) {
     PartialUpdate(0, 0, sys_width, hh);
     
     entry_count = 0; 
+    memset(current_entries, 0, sizeof(OPDSEntry) * MAX_ENTRIES);
+
+    // "address#24" = our own sorted list from its 25th book on
+    char base_url[MAX_STR_LEN];
+    strcpy(base_url, last_loaded_url);
+    int offset = 0;
+    char *mark = strchr(base_url, '#');
+    if (mark) { offset = atoi(mark + 1); *mark = '\0'; }
+
+    ListKind kind = can_filter ? GetListKind(base_url) : LIST_OTHER;
+    // A search without hits is an error for the plain catalog, so it is always done this way
+    if (kind == LIST_BOOKS && (book_order != SORT_NATURAL || server.unread_only || strstr(base_url, "/opds/search/"))) {
+        if (FetchSortedBooks(base_url, offset) == 0) { load_state = 0; return 0; }
+        LogDebug("Sorted list failed, using the plain catalog.");
+        entry_count = 0;
+    }
+
     struct MemoryStruct chunk;
-    if (FetchFeed(last_loaded_url, server.user, server.pass, &chunk) != 0) {
+    if (FetchFeed(base_url, server.user, server.pass, &chunk) != 0) {
         load_state = -1;
         return -1;
     }
-    memset(current_entries, 0, sizeof(OPDSEntry) * MAX_ENTRIES);
-    AddFeed(chunk.memory, last_loaded_url);
+    AddFeed(chunk.memory, base_url);
 
-    // The filter can leave (almost) nothing of a batch: fill up at least one screen
-    while (server.unread_only && can_filter && next_page_url[0] && entry_count < server.catalog_rows) {
+    // Needs more than one batch: a reversed list, or if the filter left (almost) nothing
+    int reverse = (kind == LIST_CATEGORIES && categories_reversed);
+    while (next_page_url[0] && entry_count < MAX_ENTRIES &&
+           (reverse || (server.unread_only && can_filter && entry_count < server.catalog_rows))) {
         char next[MAX_STR_LEN];
         strcpy(next, next_page_url);
         if (FetchFeed(next, server.user, server.pass, &chunk) != 0) break;
         AddFeed(chunk.memory, next);
+    }
+    if (reverse) {
+        for (int a = 0, b = entry_count - 1; a < b; a++, b--) {
+            OPDSEntry tmp = current_entries[a];
+            current_entries[a] = current_entries[b];
+            current_entries[b] = tmp;
+        }
     }
     load_state = 0;
     return 0;
@@ -816,6 +872,7 @@ static void OpenTab(int index) {
     active_tab = index;
     nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0;
     return_to_last_page = 0; jump_target_page = -1;
+    book_order = SORT_NATURAL; categories_reversed = 0;
     LoadCatalog(tabs[index].url);
 }
 
@@ -889,6 +946,15 @@ static void EnableUnreadFilter(const char *catalog_url) {
     }
 }
 
+// Loads the current list again from its first page
+static void ReloadFromStart() {
+    char url[MAX_STR_LEN];
+    strcpy(url, page_stack_ptr > 0 ? page_stack[0] : last_loaded_url);
+    url[strcspn(url, "#")] = '\0';
+    page_stack_ptr = 0; current_global_offset = 0; return_to_last_page = 0; jump_target_page = -1;
+    LoadCatalog(url);
+}
+
 static void SetUnreadOnly(int on) {
     if (on == server.unread_only) return;
     if (on && EnsureNetwork() != 0) { Repaint(); return; }
@@ -896,12 +962,23 @@ static void SetUnreadOnly(int on) {
     else server.unread_only = 0;
     if (on != server.unread_only) { Repaint(); return; }
     SaveSettings();
+    ReloadFromStart();
+}
 
-    // Reload the current list from its first page
-    char url[MAX_STR_LEN];
-    strcpy(url, page_stack_ptr > 0 ? page_stack[0] : last_loaded_url);
-    page_stack_ptr = 0; current_global_offset = 0; return_to_last_page = 0; jump_target_page = -1;
-    LoadCatalog(url);
+static SortOrder ShownOrder() {
+    if (GetListKind(last_loaded_url) == LIST_CATEGORIES) return categories_reversed ? SORT_ZA : SORT_AZ;
+    return book_order != SORT_NATURAL ? book_order : GetNaturalOrder(last_loaded_url);
+}
+
+// First tap: sort by this. Next tap: reverse
+static void TapSortButton(int by_date) {
+    SortOrder now = ShownOrder(), next;
+    if (by_date) next = (now == SORT_NEWEST) ? SORT_OLDEST : SORT_NEWEST;
+    else next = (now == SORT_AZ) ? SORT_ZA : SORT_AZ;
+
+    if (GetListKind(last_loaded_url) == LIST_CATEGORIES) categories_reversed = (next == SORT_ZA);
+    else book_order = (next == GetNaturalOrder(last_loaded_url)) ? SORT_NATURAL : next;
+    ReloadFromStart();
 }
 
 // Reads the server's start page and opens the newest books
@@ -910,6 +987,8 @@ void OpenCatalogRoot() {
     nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0;
     return_to_last_page = 0; jump_target_page = -1;
     tab_count = 0; active_tab = start_tab = -1;
+    book_order = SORT_NATURAL; categories_reversed = 0;
+    can_filter = 0;
     root_search_url[0] = '\0';
 
     if (FetchEntries(server.url) != 0) { Repaint(); return; }
@@ -919,7 +998,6 @@ void OpenCatalogRoot() {
     strcpy(root_search_url, current_search_url);
     root_is_opensearch = is_opensearch_url;
 
-    can_filter = 0;
     for (int i = 0; i < entry_count && !can_filter; i++) {
         if (!strstr(current_entries[i].nav_url, "/opds/navcatalog/")) continue;
         can_filter = 1;
@@ -1030,7 +1108,9 @@ void PerformSearch(char *text) {
         strcpy(final_url, absolute_url);
     }
 
-    if (nav_stack_ptr < MAX_NAV_STACK) strncpy(nav_stack[nav_stack_ptr++], last_loaded_url, MAX_STR_LEN - 1);
+    char title[300];
+    snprintf(title, sizeof(title), "Search: %s", text);
+    PushNavigation(title);
     page_stack_ptr = 0;
     current_global_offset = 0;
     return_to_last_page = 0;
@@ -1148,9 +1228,10 @@ void HandleSettingsTouch(int x, int y) {
 }
 
 // --- Catalog Header ---
-// [Exit|Back]  title  [All|Unread] [Search] [Settings|Home]
+// [Exit|Back]  title  [Search] [Settings|Home], or with Calibre's own server:
+// [Exit|Back] [A-Z|New] [All|Unread] [Search] [Settings|Home]
 // The first option of each pair is shown at the top level of the catalog.
-typedef struct { int btn_w, btn_h, btn_y, left_x, search_x, right_x, title_x, title_w, filter_x, filter_w; } HeaderLayout;
+typedef struct { int btn_w, btn_h, btn_y, left_x, search_x, right_x, title_x, title_w, filter_x, filter_w, sort_x; } HeaderLayout;
 
 static HeaderLayout GetHeaderLayout() {
     HeaderLayout l;
@@ -1163,6 +1244,7 @@ static HeaderLayout GetHeaderLayout() {
     l.filter_w = can_filter ? sys_width * 2 / 9 : 0;
     l.filter_x = l.search_x - l.filter_w - 10;
     l.title_w = l.filter_x - l.title_x - 10;
+    l.sort_x = l.filter_x - l.filter_w - 20;
     return l;
 }
 
@@ -1179,14 +1261,27 @@ static void DrawHeaderButton(int x, const HeaderLayout *l, const char *text) {
     DrawHeaderCell(x, l->btn_w, l, text, 0xDDDDDD);
 }
 
-// Two halves like the category tabs: the active one is white and underlined
+// Half of a switch. The active one is white and underlined, like the category tabs
+static void DrawSwitchHalf(const HeaderLayout *l, int x, const char *text, int active) {
+    int half = l->filter_w / 2;
+    DrawHeaderCell(x, half, l, text, active ? 0xFFFFFF : 0xDDDDDD);
+    // White all around the line, otherwise it blends into the black header
+    if (active) FillArea(x + 14, l->btn_y + l->btn_h - 18, half - 28, 8, 0x000000);
+}
+
 static void DrawUnreadSwitch(const HeaderLayout *l) {
     if (!can_filter) return;
-    int half = l->filter_w / 2, active_x = l->filter_x + (server.unread_only ? half : 0);
-    DrawHeaderCell(l->filter_x, half, l, "All", server.unread_only ? 0xDDDDDD : 0xFFFFFF);
-    DrawHeaderCell(l->filter_x + half, half, l, "Unread", server.unread_only ? 0xFFFFFF : 0xDDDDDD);
-    // White all around the line, otherwise it blends into the black header
-    FillArea(active_x + 14, l->btn_y + l->btn_h - 18, half - 28, 8, 0x000000);
+    DrawSwitchHalf(l, l->filter_x, "All", !server.unread_only);
+    DrawSwitchHalf(l, l->filter_x + l->filter_w / 2, "Unread", server.unread_only);
+}
+
+// Shows the current order: A-Z / Z-A, New / Old
+static void DrawSortSwitch(const HeaderLayout *l, ListKind kind) {
+    SortOrder order = ShownOrder();
+    DrawSwitchHalf(l, l->sort_x, order == SORT_ZA ? "Z-A" : "A-Z", order == SORT_AZ || order == SORT_ZA);
+    if (kind == LIST_BOOKS) {
+        DrawSwitchHalf(l, l->sort_x + l->filter_w / 2, order == SORT_OLDEST ? "Old" : "New", order == SORT_NEWEST || order == SORT_OLDEST);
+    }
 }
 
 void DrawBrowsingView() {
@@ -1202,8 +1297,10 @@ void DrawBrowsingView() {
     
     HeaderLayout l = GetHeaderLayout();
     int at_root = (nav_stack_ptr == 0);
+    ListKind kind = can_filter ? GetListKind(last_loaded_url) : LIST_OTHER;
     SetTextFont(36, top_fg); 
-    DrawTextRect(l.title_x, (hh / 2) - 22, l.title_w, 44, current_feed_title[0] ? current_feed_title : "Calibre", ALIGN_CENTER | DOTS);
+    if (kind != LIST_OTHER) DrawSortSwitch(&l, kind);
+    else DrawTextRect(l.title_x, (hh / 2) - 22, l.title_w, 44, current_feed_title[0] ? current_feed_title : "Calibre", ALIGN_CENTER | DOTS);
 
     DrawHeaderButton(l.left_x, &l, at_root ? "Exit" : "Back");
     DrawUnreadSwitch(&l);
@@ -1303,24 +1400,26 @@ void DrawBrowsingView() {
             y += dynamic_row_h;
         }
 
-        char page_txt[128]; 
+        char page_txt[256]; 
+        int len = 0;
+        if (nav_stack_ptr > 0) len = snprintf(page_txt, sizeof(page_txt), "%s   |   ", nav_titles[nav_stack_ptr - 1]);
         int absolute_page = current_global_offset + current_page + 1;
         int local_max_pages = (entry_count + entries_per_page - 1) / entries_per_page;
         
         if (total_results > 0) {
             int absolute_max_pages = (total_results + entries_per_page - 1) / entries_per_page;
-            snprintf(page_txt, sizeof(page_txt), "Page %d / %d   |   Total Catalog: %d", absolute_page, absolute_max_pages, total_results);
+            snprintf(page_txt + len, sizeof(page_txt) - len, "Page %d / %d   |   %d %s", absolute_page, absolute_max_pages, total_results, total_results == 1 ? "book" : "books");
         } else {
             int known_max = current_global_offset + local_max_pages;
             if (strlen(next_page_url) == 0) {
-                snprintf(page_txt, sizeof(page_txt), "Page %d / %d", absolute_page, known_max);
+                snprintf(page_txt + len, sizeof(page_txt) - len, "Page %d / %d", absolute_page, known_max);
             } else {
-                snprintf(page_txt, sizeof(page_txt), "Page %d / %d+", absolute_page, known_max);
+                snprintf(page_txt + len, sizeof(page_txt) - len, "Page %d / %d+", absolute_page, known_max);
             }
         }
         
         SetTextFont(24, 0x555555); 
-        DrawTextRect(0, footer_y - 45, sys_width, 30, page_txt, ALIGN_CENTER);
+        DrawTextRect(20, footer_y - 45, sys_width - 40, 30, page_txt, ALIGN_CENTER | DOTS);
         
         if (current_page > 0 || page_stack_ptr > 0) DrawButton(20, footer_y, sys_width/2 - 30, row_h, "<< PREV", 0);
         if (end < entry_count) DrawButton(sys_width/2 + 10, footer_y, sys_width/2 - 30, row_h, "NEXT >>", 0);
@@ -1393,6 +1492,13 @@ void HandleBrowsingTouch(int x, int y) {
                 FlashArea(l.filter_x + right * (l.filter_w / 2), l.btn_y, l.filter_w / 2, l.btn_h);
                 SetUnreadOnly(right);
             }
+        } else if (can_filter && x >= l.sort_x && x < l.sort_x + l.filter_w) {
+            ListKind kind = GetListKind(last_loaded_url);
+            int right = (x >= l.sort_x + l.filter_w / 2);
+            if (kind == LIST_BOOKS || (kind == LIST_CATEGORIES && !right)) {
+                FlashArea(l.sort_x + right * (l.filter_w / 2), l.btn_y, l.filter_w / 2, l.btn_h);
+                TapSortButton(right);
+            }
         } else if (x >= l.right_x) { 
             FlashArea(l.right_x, l.btn_y, l.btn_w, l.btn_h);
             if (at_root) OpenSettings();
@@ -1460,7 +1566,7 @@ void HandleBrowsingTouch(int x, int y) {
             FlashArea(0, ly, sys_width, dynamic_row_h);
 
             if (strlen(e->nav_url) > 0 && e->is_book == 0) {
-                if (nav_stack_ptr < MAX_NAV_STACK) strncpy(nav_stack[nav_stack_ptr++], last_loaded_url, MAX_STR_LEN - 1);
+                PushNavigation(e->title);
                 page_stack_ptr = 0; current_global_offset = 0; return_to_last_page = 0; LoadCatalog(e->nav_url);
             } else if (e->is_book) {
                 selected_entry_index = i; UnloadGlobalCover();

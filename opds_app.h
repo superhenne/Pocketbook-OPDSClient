@@ -105,8 +105,14 @@ void LoadDeviceBooks();
 void RememberDownload(const char *url, const char *path);
 int IsOnDevice(const OPDSEntry *e);
 
-// readfilter.c
-int LoadReadBooks(const char *catalog_url);
+// calibre.c
+typedef enum { LIST_OTHER, LIST_BOOKS, LIST_CATEGORIES } ListKind;
+typedef enum { SORT_NATURAL, SORT_AZ, SORT_ZA, SORT_NEWEST, SORT_OLDEST } SortOrder;
+ListKind GetListKind(const char *url);
+SortOrder GetNaturalOrder(const char *url);
+int GetSortedFeed(const char *url, SortOrder order, int offset, int count, char *feed_url, size_t size);
+void ApplySortedOrder(int offset);
+int LoadReadBooks(const char *url);
 int IsReadBook(const OPDSEntry *e);
 
 void URLEncode(const char *src, char *dest);
