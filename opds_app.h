@@ -10,7 +10,6 @@
 #include <libxml/xpathInternals.h>
 
 // --- Constants ---
-#define MAX_SERVERS 10
 #define MAX_STR_LEN 512
 #define MAX_ENTRIES 1500
 #define MAX_FORMATS 5
@@ -19,9 +18,8 @@
 #define IMAGES_DIR APP_ROOT_DIR "images/"
 #define BOOKS_DIR "/mnt/ext1/Downloads/"
 
-// New and Legacy Config File Locations
-#define NEW_CFG_FILE APP_ROOT_DIR "opds_client.cfg"
-#define LEGACY_CFG_FILE "/mnt/ext1/system/config/opds_client.cfg"
+#define CFG_FILE APP_ROOT_DIR "opds_client.cfg"
+#define OLD_CFG_BACKUP APP_ROOT_DIR "opds_client_old.cfg" // Multi-server config of v1.0
 
 #define FOLDER_ICON IMAGES_DIR "folder.png"
 #define BOOK_ICON IMAGES_DIR "book.png"
@@ -29,15 +27,12 @@
 #define APP_USER_AGENT "PocketBook-OPDS-Expert/1.0 (PocketBook Era; Linux)"
 
 typedef enum AppState {
-    STATE_MAIN_MENU,
-    STATE_SERVER_OPTIONS,
-    STATE_SERVER_FORM,
+    STATE_SETTINGS,
     STATE_BROWSING,
     STATE_BOOK_DETAILS
 } AppState;
 
 typedef struct {
-    char name[MAX_STR_LEN];
     char url[MAX_STR_LEN];
     char user[MAX_STR_LEN];
     char pass[MAX_STR_LEN];
@@ -64,11 +59,8 @@ typedef struct {
 
 // --- Global Variables (Externs) ---
 extern AppState current_state;
-extern int server_count;
-extern int current_server_index;
-extern int editing_server_index;
 extern int selected_entry_index;
-extern OPDSServer servers[MAX_SERVERS];
+extern OPDSServer server;
 extern OPDSServer temp_server;
 extern OPDSEntry current_entries[MAX_ENTRIES];
 extern int entry_count;
@@ -87,12 +79,9 @@ int DownloadBook(const char *url, const char *tmp_path, char *out_filename, cons
 
 int ParseOPDSFeed(const char *xml_data, const char *base_url);
 
-void DrawMainMenu();
-void HandleMainMenuTouch(int x, int y);
-void DrawServerOptions();
-void HandleServerOptionsTouch(int x, int y);
-void DrawServerForm();
-void HandleServerFormTouch(int x, int y);
+void DrawSettings();
+void HandleSettingsTouch(int x, int y);
+void OpenSettings();
 void DrawBrowsingView();
 void HandleBrowsingTouch(int x, int y);
 void DrawBookDetails();
@@ -100,7 +89,13 @@ void HandleBookDetailsTouch(int x, int y);
 void HandleHardwareButtons(int key);
 void LoadCatalog(const char *url);
 void Repaint();
-void SaveServers();
-void LoadServers();
+void OpenCatalogRoot();
+void HandleBackKey();
+void SaveSettings();
+void LoadSettings();
+
+// library.c
+void AddBookToLibrary(const char *path);
+int HandleScanArgument(int argc, char *argv[]);
 
 #endif

@@ -1,20 +1,21 @@
 # PocketBook OPDS Client
 
-An OPDS catalog client built in C for PocketBook e-readers. This application allows users to connect to OPDS servers (such as COPS, Calibre-Web, and Project Gutenberg), browse catalogs, search for titles, and download books directly to the device.
+An OPDS catalog client built in C for PocketBook e-readers. It connects to one OPDS server, typically your own Calibre (Calibre content server, Calibre-Web, COPS), and lets you browse, search and download books directly to the device.
 
 ## Features
 
 * **E-Ink Optimized UI:** Built with `libinkview`. Includes visual touch feedback (screen inversion) for button presses and interactions.
 * **Native Dark Mode Support:** Seamlessly integrates with PocketBook's system-wide Dark Mode (Firmware 6.8+). Book covers are intelligently processed so they retain their original colors while the rest of the interface inverts perfectly.
-* **Customizable Layout:** Adjust the catalog view to display between 4 and 10 rows per page via the Server Settings menu. Fonts, thumbnails, and touch targets scale dynamically to ensure comfortable reading and tapping at any size.
-* **Robust Configuration:** Settings are safely stored in a text-based file directly in the app's folder (`/mnt/ext1/applications/OPDSClient/opds_client.cfg`) to prevent system write-protection issues. The app automatically detects and migrates legacy binary save files.
+* **One Server, No Menus:** The app opens your catalog right away. On first start it asks for the server address; later you find it under *Settings* at the top level of the catalog.
+* **Customizable Layout:** Adjust the catalog view to display between 4 and 10 rows per page in the settings. Fonts, thumbnails, and touch targets scale dynamically.
+* **Configuration File:** Settings are stored as text in `/mnt/ext1/applications/OPDSClient/opds_client.cfg`. The server list of v1.0 is migrated automatically: the app keeps the server with "calibre" in its name or address, otherwise the first one with a login, otherwise the first one. The old file is kept as `opds_client_old.cfg`.
 * **Embedded Assets:** Icons are compiled directly into the binary, requiring no external image files for the base UI. Line-art icons smoothly adapt to Dark Mode.
 * **Cache Management:** Maintains a 20MB cache limit for downloaded cover images. The app automatically deletes the oldest thumbnails when this limit is reached.
 * **Search Support:** Compatible with standard OPDS search endpoints and OpenSearch. Includes URL encoding to handle multi-word searches on Python-based servers like Calibre-Web.
 * **Continuous Pagination:** Tracks page numbers across server batches to provide a seamless browsing experience.
 * **Network Handling:** Uses connection reuse, automatically resolves relative URLs, and implements 30-second timeouts to handle unresponsive servers without freezing the device.
-* **Downloads:** Books are downloaded directly to the device's storage. 
-  * *Note on Library Integration:* Books downloaded via the app may not automatically appear in the native PocketBook Library app. You may need to trigger a library rescan or use an external script (such as an `iv2sh` command) to force the OS to index the new files.
+* **Downloads:** Books are downloaded directly to the device's `Downloads` folder, with a progress bar that does not flash the screen.
+* **Library Integration:** After each download the app runs the firmware's `scanner.app` in the background, so the book appears in the PocketBook library. The scan also completes if you close the app.
 
 ---
 
@@ -23,7 +24,7 @@ An OPDS catalog client built in C for PocketBook e-readers. This application all
 1. Download the compiled `OPDSClient.app` file.
 2. Connect your PocketBook to your computer via USB.
 3. Copy `OPDSClient.app` into the `applications` folder on your device's internal storage. *(Note: This folder may be hidden by your computer's operating system).*
-4. OPTIONAL:  If you want to have a couple of starting servers aleady configured you can copy the `opds_client.cfg` file into the `applications\OPDSClient\` folder.  If you havn't run the application yet the `OPDSClient` folder won't exist. You will have to create it manually or run the app once and come back and copy this file.
+4. OPTIONAL: To avoid typing the server address on the device, edit `opds_client.cfg` and copy it to `applications/OPDSClient/` (create that folder if it does not exist).
 5. Disconnect the device. The app will be available in your PocketBook's "Applications" menu.
 
 ---
@@ -34,7 +35,7 @@ The application supports both touchscreen input and hardware button navigation.
 
 ### Touchscreen Controls
 * **Visual Feedback:** Tapping a book or folder will invert the row color to indicate the touch was registered while the network request processes.
-* **Header Navigation:** When browsing a catalog, tap the catalog title at the top of the screen to return directly to the Server Options menu.
+* **Header Navigation:** *Exit* and *Settings* are shown at the top level of the catalog, *Back* and *Home* everywhere below.
 
 ### Hardware Button Mappings
 
@@ -53,7 +54,7 @@ The app logs network requests and errors if a trigger file is present.
 **To enable and access logs:**
 1. Create an empty file named `LOGTRIGGER.TXT` in the app's installation folder (`/mnt/ext1/applications/OPDSClient/`).
 2. Run the application and perform the actions you wish to log.
-3. Open the `opds_client.log` file on your computer. This file contains `libcurl` network traces, HTTP headers, and redirect information.
+3. Open the `opds_client.log` file on your computer. It contains network requests, HTTP headers, errors, and the result of each library scan.
 
 I have tested on a Pocketbook ERA and Inkpad Color 3. I made the UI scalable but have not tested on any older or lower resolution devices.
 

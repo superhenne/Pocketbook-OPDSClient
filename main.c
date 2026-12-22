@@ -1,3 +1,4 @@
+#define _GNU_SOURCE // strcasestr
 #include "opds_app.h"
 #include <inkview.h>
 #include <stdio.h>
@@ -17,24 +18,11 @@
 typedef void (*IvSetAppCapability_t)(int);
 
 // Global State Variables
-enum AppState current_state = STATE_MAIN_MENU; 
-int server_count = 0;
-int current_server_index = -1;
-int editing_server_index = -1;
+enum AppState current_state = STATE_SETTINGS;
 int selected_entry_index = -1;
-OPDSServer servers[MAX_SERVERS];
+OPDSServer server;
 OPDSServer temp_server;
 OPDSEntry current_entries[MAX_ENTRIES];
-
-// Temporary struct required to safely migrate users with legacy binary files 
-// without crashing due to mismatched struct sizes
-typedef struct {
-    char name[MAX_STR_LEN];
-    char url[MAX_STR_LEN];
-    char user[MAX_STR_LEN];
-    char pass[MAX_STR_LEN];
-    int fetch_thumbs; 
-} OldOPDSServer;
 
 int entry_count = 0;
 char current_host[MAX_STR_LEN];
@@ -64,190 +52,110 @@ void LogDebug(const char *msg) {
     }
 }
 
-// External UI Handlers
-extern void DrawMainMenu();
-extern void HandleMainMenuTouch(int x, int y);
-extern void DrawServerOptions();
-extern void HandleServerOptionsTouch(int x, int y);
-extern void DrawServerForm();
-extern void HandleServerFormTouch(int x, int y);
-extern void DrawBrowsingView();
-extern void HandleBrowsingTouch(int x, int y);
-extern void DrawBookDetails();
-extern void HandleBookDetailsTouch(int x, int y);
-extern void HandleHardwareButtons(int key);
-extern void InitNetwork();
-extern void CleanupNetwork();
-
 void Repaint() {
     ClearScreen();
     switch (current_state) {
-        case STATE_MAIN_MENU:      DrawMainMenu(); break;
-        case STATE_SERVER_OPTIONS: DrawServerOptions(); break;
-        case STATE_SERVER_FORM:    DrawServerForm(); break;
+        case STATE_SETTINGS:       DrawSettings(); break;
         case STATE_BROWSING:       DrawBrowsingView(); break;
         case STATE_BOOK_DETAILS:   DrawBookDetails(); break;
     }
     FullUpdate();
 }
 
-void SaveServers() {
+static void ClampRows() {
+    if (server.catalog_rows < 4) server.catalog_rows = 4;
+    if (server.catalog_rows > 10) server.catalog_rows = 10;
+}
+
+void SaveSettings() {
     // Ensure the application directory exists before attempting to save!
     mkdir(APP_ROOT_DIR, 0777);
 
     // Touch the file to ensure it exists before OpenConfig tries to read it
-    FILE *f = fopen(NEW_CFG_FILE, "a");
+    FILE *f = fopen(CFG_FILE, "a");
     if (f) fclose(f);
 
-    // Use InkView's built-in config system
-    iconfig *cfg = OpenConfig(NEW_CFG_FILE, NULL);
+    iconfig *cfg = OpenConfig(CFG_FILE, NULL);
     if (!cfg) {
         LogDebug("Failed to open config for saving.");
         return;
     }
-
-    WriteInt(cfg, "server_count", server_count);
-    
-    for (int i = 0; i < server_count; i++) {
-        char key[64];
-        
-        snprintf(key, sizeof(key), "server_%d_name", i); 
-        WriteString(cfg, key, servers[i].name);
-        
-        snprintf(key, sizeof(key), "server_%d_url", i);  
-        WriteString(cfg, key, servers[i].url);
-        
-        snprintf(key, sizeof(key), "server_%d_user", i); 
-        WriteString(cfg, key, servers[i].user);
-        
-        snprintf(key, sizeof(key), "server_%d_pass", i); 
-        WriteString(cfg, key, servers[i].pass);
-        
-        snprintf(key, sizeof(key), "server_%d_fetch_thumbs", i); 
-        WriteInt(cfg, key, servers[i].fetch_thumbs);
-        
-        snprintf(key, sizeof(key), "server_%d_catalog_rows", i); 
-        WriteInt(cfg, key, servers[i].catalog_rows);
-    }
-    
+    WriteString(cfg, "url", server.url);
+    WriteString(cfg, "user", server.user);
+    WriteString(cfg, "pass", server.pass);
+    WriteInt(cfg, "fetch_thumbs", server.fetch_thumbs);
+    WriteInt(cfg, "catalog_rows", server.catalog_rows);
     SaveConfig(cfg);
     CloseConfig(cfg);
 }
 
-void LoadServers() {
-    // Ensure the app directory is available immediately on boot
-    mkdir(APP_ROOT_DIR, 0777);
+static void ReadServer(iconfig *cfg, const char *prefix, OPDSServer *out) {
+    char key[64];
+    memset(out, 0, sizeof(OPDSServer));
+    snprintf(key, sizeof(key), "%surl", prefix);
+    strncpy(out->url, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
+    snprintf(key, sizeof(key), "%suser", prefix);
+    strncpy(out->user, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
+    snprintf(key, sizeof(key), "%spass", prefix);
+    strncpy(out->pass, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
+    snprintf(key, sizeof(key), "%sfetch_thumbs", prefix);
+    out->fetch_thumbs = ReadInt(cfg, key, 1);
+    snprintf(key, sizeof(key), "%scatalog_rows", prefix);
+    out->catalog_rows = ReadInt(cfg, key, 10);
+}
 
-    // --- NORMAL TEXT LOAD FROM NEW LOCATION ---
-    // Explicitly check if the file exists on the filesystem first.
-    if (access(NEW_CFG_FILE, F_OK) == 0) {
-        iconfig *cfg = OpenConfig(NEW_CFG_FILE, NULL);
-        if (cfg) {
-            server_count = ReadInt(cfg, "server_count", 0);
-            if (server_count > MAX_SERVERS) server_count = MAX_SERVERS;
+// v1.0 stored a list of servers. Picks the one that is most likely the user's own
+// Calibre: named so, otherwise one with a login, otherwise the first in the list.
+static int ReadBestOldServer(iconfig *cfg) {
+    int count = ReadInt(cfg, "server_count", 0), best_score = -1;
+    for (int i = 0; i < count && i < 10; i++) {
+        char prefix[32], key[64];
+        OPDSServer s;
+        snprintf(prefix, sizeof(prefix), "server_%d_", i);
+        ReadServer(cfg, prefix, &s);
+        if (s.url[0] == '\0') continue;
 
-            for (int i = 0; i < server_count; i++) {
-                char key[64];
-                
-                snprintf(key, sizeof(key), "server_%d_name", i);
-                strncpy(servers[i].name, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
-                
-                snprintf(key, sizeof(key), "server_%d_url", i);
-                strncpy(servers[i].url, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
-                
-                snprintf(key, sizeof(key), "server_%d_user", i);
-                strncpy(servers[i].user, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
-                
-                snprintf(key, sizeof(key), "server_%d_pass", i);
-                strncpy(servers[i].pass, ReadString(cfg, key, ""), MAX_STR_LEN - 1);
-                
-                snprintf(key, sizeof(key), "server_%d_fetch_thumbs", i);
-                servers[i].fetch_thumbs = ReadInt(cfg, key, 1); 
-                
-                snprintf(key, sizeof(key), "server_%d_catalog_rows", i);
-                servers[i].catalog_rows = ReadInt(cfg, key, 10); 
-                if (servers[i].catalog_rows < 4) servers[i].catalog_rows = 4;
-                if (servers[i].catalog_rows > 10) servers[i].catalog_rows = 10;
-            }
-
-            CloseConfig(cfg);
-        }
-        return; // Successfully loaded from new location
+        snprintf(key, sizeof(key), "%sname", prefix);
+        int score = 0;
+        if (strcasestr(ReadString(cfg, key, ""), "calibre") || strcasestr(s.url, "calibre")) score = 2;
+        else if (s.user[0]) score = 1;
+        if (score > best_score) { best_score = score; server = s; }
     }
+    return best_score >= 0;
+}
 
-    // --- MIGRATION CHECK FROM LEGACY LOCATION ---
-    if (access(LEGACY_CFG_FILE, F_OK) == 0) {
-        FILE *fp = fopen(LEGACY_CFG_FILE, "rb");
-        if (fp) {
-            int magic_check = -1;
-            fread(&magic_check, sizeof(int), 1, fp);
-            fclose(fp);
+void LoadSettings() {
+    mkdir(APP_ROOT_DIR, 0777);
+    memset(&server, 0, sizeof(server));
+    server.fetch_thumbs = 1;
+    server.catalog_rows = 10;
 
-            if (magic_check >= 0 && magic_check <= MAX_SERVERS) {
-                LogDebug("Detected old binary config format in legacy location. Migrating...");
-                fp = fopen(LEGACY_CFG_FILE, "rb");
-                if (fread(&server_count, sizeof(int), 1, fp) == 1) {
-                    if (server_count > MAX_SERVERS) server_count = MAX_SERVERS;
-                    OldOPDSServer old_servers[MAX_SERVERS];
-                    fread(old_servers, sizeof(OldOPDSServer), server_count, fp);
-                    for(int i = 0; i < server_count; i++) {
-                        strncpy(servers[i].name, old_servers[i].name, MAX_STR_LEN);
-                        strncpy(servers[i].url, old_servers[i].url, MAX_STR_LEN);
-                        strncpy(servers[i].user, old_servers[i].user, MAX_STR_LEN);
-                        strncpy(servers[i].pass, old_servers[i].pass, MAX_STR_LEN);
-                        servers[i].fetch_thumbs = old_servers[i].fetch_thumbs;
-                        servers[i].catalog_rows = 10; // Default new property
-                    }
-                }
-                fclose(fp);
-            } else {
-                LogDebug("Detected intermediate text config in legacy location. Migrating...");
-                iconfig *old_cfg = OpenConfig(LEGACY_CFG_FILE, NULL);
-                if (old_cfg) {
-                    server_count = ReadInt(old_cfg, "server_count", 0);
-                    if (server_count > MAX_SERVERS) server_count = MAX_SERVERS;
+    if (access(CFG_FILE, F_OK) != 0) return;
+    iconfig *cfg = OpenConfig(CFG_FILE, NULL);
+    if (!cfg) return;
 
-                    for (int i = 0; i < server_count; i++) {
-                        char key[64];
-                        snprintf(key, sizeof(key), "server_%d_name", i);
-                        strncpy(servers[i].name, ReadString(old_cfg, key, ""), MAX_STR_LEN - 1);
-                        snprintf(key, sizeof(key), "server_%d_url", i);
-                        strncpy(servers[i].url, ReadString(old_cfg, key, ""), MAX_STR_LEN - 1);
-                        snprintf(key, sizeof(key), "server_%d_user", i);
-                        strncpy(servers[i].user, ReadString(old_cfg, key, ""), MAX_STR_LEN - 1);
-                        snprintf(key, sizeof(key), "server_%d_pass", i);
-                        strncpy(servers[i].pass, ReadString(old_cfg, key, ""), MAX_STR_LEN - 1);
-                        snprintf(key, sizeof(key), "server_%d_fetch_thumbs", i);
-                        servers[i].fetch_thumbs = ReadInt(old_cfg, key, 1); 
-                        snprintf(key, sizeof(key), "server_%d_catalog_rows", i);
-                        servers[i].catalog_rows = ReadInt(old_cfg, key, 10); 
-                        if (servers[i].catalog_rows < 4) servers[i].catalog_rows = 4;
-                        if (servers[i].catalog_rows > 10) servers[i].catalog_rows = 10;
-                    }
-                    CloseConfig(old_cfg);
-                }
-            }
-            
-            // Backup the old file so we don't read it again
-            char bak_file[MAX_STR_LEN];
-            snprintf(bak_file, sizeof(bak_file), "%s.bak", LEGACY_CFG_FILE);
-            rename(LEGACY_CFG_FILE, bak_file); 
-            
-            // Save immediately in the new robust text format at the NEW location
-            SaveServers(); 
-        }
-    } else {
-        server_count = 0;
+    int migrated = 0;
+    if (ReadInt(cfg, "server_count", -1) >= 0) migrated = ReadBestOldServer(cfg);
+    else ReadServer(cfg, "", &server);
+    CloseConfig(cfg);
+    ClampRows();
+
+    if (migrated) {
+        LogDebug("Migrating multi-server config to a single server.");
+        rename(CFG_FILE, OLD_CFG_BACKUP);
+        SaveSettings();
     }
 }
 
 static int main_handler(int event, int a, int b) {
+    static int started = 0;
+
     switch (event) {
 
         case EVT_INIT:
             sys_width = ScreenWidth();
             sys_height = ScreenHeight();
-            LoadServers();
+            LoadSettings();
             LogDebug("--- App Started ---");
 
             // --- Dynamic Loading for Dark Mode (FW 6.8+) ---
@@ -272,7 +180,13 @@ static int main_handler(int event, int a, int b) {
         case EVT_FOREGROUND:
             // Handle app un-minimization or device waking from sleep
             SetPanelType(0); 
-            Repaint();       
+            if (!started) {
+                started = 1;
+                if (server.url[0]) OpenCatalogRoot();
+                else OpenSettings();
+            } else {
+                Repaint();
+            }
             break;
             
         case EVT_BACKGROUND:
@@ -287,11 +201,7 @@ static int main_handler(int event, int a, int b) {
 
         case EVT_KEYPRESS:
             if (a == IV_KEY_BACK) { 
-                if (current_state == STATE_MAIN_MENU) CloseApp();
-                else {
-                    current_state = STATE_MAIN_MENU;
-                    Repaint();
-                }
+                HandleBackKey();
             } else {
                 HandleHardwareButtons(a);
             }
@@ -299,9 +209,7 @@ static int main_handler(int event, int a, int b) {
 
         case EVT_POINTERUP:
             switch (current_state) {
-                case STATE_MAIN_MENU:      HandleMainMenuTouch(a, b); break;
-                case STATE_SERVER_OPTIONS: HandleServerOptionsTouch(a, b); break;
-                case STATE_SERVER_FORM:    HandleServerFormTouch(a, b); break;
+                case STATE_SETTINGS:       HandleSettingsTouch(a, b); break;
                 case STATE_BROWSING:       HandleBrowsingTouch(a, b); break;
                 case STATE_BOOK_DETAILS:   HandleBookDetailsTouch(a, b); break;
             }
@@ -314,6 +222,7 @@ static int main_handler(int event, int a, int b) {
 }
 
 int main(int argc, char *argv[]) {
+    if (HandleScanArgument(argc, argv)) return 0;
     InkViewMain(main_handler);
     return 0;
 }

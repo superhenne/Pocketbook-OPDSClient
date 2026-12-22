@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <time.h>
 #include "icons.h" 
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -39,6 +40,8 @@ int jump_target_page = -1;
 int current_page = 0;
 
 char last_loaded_url[MAX_STR_LEN] = {0};
+static int load_state = 0; // Catalog: 0 = loaded, 1 = loading, -1 = failed
+static int saved_format = -1; // Format of the open book that was just downloaded
 
 extern void LogDebug(const char *msg);
 extern int is_opensearch_url;
@@ -146,11 +149,7 @@ void DrawSmartBitmap(int x, int y, int w, int h, ibitmap *bmp, int flags, int pr
 
 // Calculates the requested rows for the active server dynamically
 int GetCatalogRows() {
-    if (current_server_index >= 0 && current_server_index < server_count) {
-        int r = servers[current_server_index].catalog_rows;
-        return (r >= 4 && r <= 10) ? r : 10;
-    }
-    return 10;
+    return server.catalog_rows;
 }
 
 // --- NEW: Centralized Visual Feedback Helper ---
@@ -257,29 +256,61 @@ ibitmap* LoadCoverSTB(const char *path) {
     return bm;
 }
 
-void ShowDownloadProgress(long long total, long long current) {
-    static int last_percent = -1;
-    int percent = (total > 0) ? (int)((current * 100) / total) : 0;
-    if (percent == last_percent) return;
-    last_percent = percent;
+// --- Download Progress ---
+// Drawn inside the tapped download button. The frame is drawn once; after that only
+// the newly filled part of the bar and the number are sent to the screen. Everything
+// is pure black on white, so the display can use its fast mode that does not flash.
+static int dl_x, dl_y, dl_w, dl_h, dl_filled, dl_percent;
+static long long dl_last_ms;
 
-    int bw = sys_width * 0.8;
-    int bh = 60;
-    int bx = (sys_width - bw) / 2;
-    int by = (sys_height / 2) - 60;
+static long long NowMs() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
 
-    FillArea(bx - 20, by - 80, bw + 40, 200, 0xFFFFFF);
-    DrawRect(bx - 20, by - 80, bw + 40, 200, 0x000000);
+void BeginDownloadProgress(int x, int y, int w, int h) {
+    dl_x = x; dl_y = y; dl_w = w; dl_h = h;
+    dl_filled = 0; dl_percent = 0;
+    dl_last_ms = NowMs();
 
+    FillArea(x, y, w, h, 0xFFFFFF);
+    DrawRect(x, y, w, h, 0x000000);
     SetTextFont(36, 0x000000);
-    char buf[64]; snprintf(buf, sizeof(buf), "Downloading: %d%%", percent);
-    DrawTextRect(bx, by - 50, bw, 40, buf, ALIGN_CENTER);
-    
-    DrawRect(bx, by + 10, bw, bh, 0x000000);
-    int fill_w = (int)((bw - 4) * percent / 100);
-    if (fill_w > 0) FillArea(bx + 2, by + 12, fill_w, bh - 4, 0x555555);
+    DrawTextRect(x + 20, y + 10, w / 2, 40, "Downloading...", ALIGN_LEFT);
+    DrawRect(x + 20, y + h - 30, w - 40, 18, 0x000000);
+    PartialUpdate(x, y, w, h);
+}
 
-    PartialUpdate(bx - 30, by - 90, bw + 60, 220);
+void ShowDownloadProgress(long long total, long long current) {
+    long long now = NowMs();
+    if (current <= 0 || now - dl_last_ms < 700) return;
+
+    char buf[32];
+    if (total > 0) {
+        int percent = (int)((current * 100) / total);
+        if (percent < dl_percent + 5 && percent < 100) return;
+        if (percent == dl_percent) return;
+        dl_percent = percent;
+        snprintf(buf, sizeof(buf), "%d%%", percent);
+
+        int bar_x = dl_x + 22, bar_y = dl_y + dl_h - 28, bar_w = dl_w - 44;
+        int fill = (int)((long long)bar_w * percent / 100);
+        FillArea(bar_x + dl_filled, bar_y, fill - dl_filled, 14, 0x000000);
+        PartialUpdateBW(bar_x + dl_filled, bar_y, fill - dl_filled, 14);
+        dl_filled = fill;
+    } else {
+        // The server did not announce the size
+        if (now - dl_last_ms < 2000) return;
+        snprintf(buf, sizeof(buf), "%.1f MB", current / 1048576.0);
+    }
+    dl_last_ms = now;
+
+    int text_w = 200, text_x = dl_x + dl_w - 20 - text_w;
+    FillArea(text_x, dl_y + 10, text_w, 44, 0xFFFFFF);
+    SetTextFont(36, 0x000000);
+    DrawTextRect(text_x, dl_y + 10, text_w, 40, buf, ALIGN_RIGHT);
+    PartialUpdateBW(text_x, dl_y + 10, text_w, 44);
 }
 
 int CheckDownloadCancel() { return 0; }
@@ -391,9 +422,15 @@ void GoBackInHierarchy() {
         return_to_last_page = 0;  
         LoadCatalog(nav_stack[nav_stack_ptr]); 
     } else { 
-        current_state = STATE_SERVER_OPTIONS; 
-        Repaint(); 
+        ManageImageCache();
+        CloseApp();
     }
+}
+
+void OpenCatalogRoot() {
+    strncpy(current_host, server.url, MAX_STR_LEN - 1);
+    nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0;
+    LoadCatalog(server.url);
 }
 
 void StripHTML(char *src) {
@@ -586,14 +623,8 @@ void JumpToPageCallback(char *text) {
     }
 }
 
-void TriggerLibraryRefresh() {
-    if (access("/usr/bin/iv2sh", F_OK) == 0) system("/usr/bin/iv2sh SendEventTo -1 154 &");
-    else if (access("/ebrmain/bin/iv2sh", F_OK) == 0) system("/ebrmain/bin/iv2sh SendEventTo -1 154 &");
-    else Message(ICON_INFORMATION, "Failed", "iv2sh not found", 2000);
-}
-
 void JIT_DecodePageThumbnails() {
-    if (!servers[current_server_index].fetch_thumbs) return;
+    if (!server.fetch_thumbs) return;
     int entries_per_page = GetCatalogRows();
     int start = current_page * entries_per_page;
     int end = start + entries_per_page;
@@ -610,7 +641,7 @@ void JIT_DecodePageThumbnails() {
 }
 
 void FetchThumbnailsForPage() {
-    if (!servers[current_server_index].fetch_thumbs) return;
+    if (!server.fetch_thumbs) return;
     int entries_per_page = GetCatalogRows();
     int start = current_page * entries_per_page;
     int end = start + entries_per_page;
@@ -631,7 +662,7 @@ void FetchThumbnailsForPage() {
             snprintf(t_path, sizeof(t_path), "%scache_%lu.jpg", IMAGES_DIR, hash_str(current_entries[i].thumb_url));
 
             struct stat st;
-            if (stat(t_path, &st) == 0 || DownloadImage(current_entries[i].thumb_url, t_path, servers[current_server_index].user, servers[current_server_index].pass) == 0) {
+            if (stat(t_path, &st) == 0 || DownloadImage(current_entries[i].thumb_url, t_path, server.user, server.pass) == 0) {
                 list_thumbs[i] = LoadCoverSTB(t_path);
                 if (list_thumbs[i]) {
                     int row_index = i - start;
@@ -646,10 +677,17 @@ void FetchThumbnailsForPage() {
 }
 
 void LoadCatalog(const char *url) {
+    // Remember the target first, so that "Try Again" works after a failure
+    if (url != last_loaded_url) {
+        strncpy(last_loaded_url, url, MAX_STR_LEN - 1);
+        last_loaded_url[MAX_STR_LEN - 1] = '\0';
+    }
+    current_state = STATE_BROWSING;
+    load_state = 1;
+
     if (EnsureNetwork() != 0) {
-        if (current_state != STATE_BROWSING) {
-            current_state = STATE_SERVER_OPTIONS;
-        }
+        entry_count = 0;
+        load_state = -1;
         Repaint();
         return; 
     }
@@ -664,13 +702,10 @@ void LoadCatalog(const char *url) {
     FillArea(0, 0, sys_width, hh, top_bg);
     SetTextFont(36, top_fg);
     DrawTextRect(0, (hh/2)-20, sys_width, 40, "Connecting...", ALIGN_CENTER);
-    FullUpdate(); 
-    
-    strncpy(last_loaded_url, url, MAX_STR_LEN - 1); 
-    last_loaded_url[MAX_STR_LEN - 1] = '\0';
+    PartialUpdate(0, 0, sys_width, hh);
     
     struct MemoryStruct chunk;
-    if (FetchFeed(last_loaded_url, servers[current_server_index].user, servers[current_server_index].pass, &chunk) == 0) {
+    if (FetchFeed(last_loaded_url, server.user, server.pass, &chunk) == 0) {
         memset(current_entries, 0, sizeof(OPDSEntry) * MAX_ENTRIES);
         entry_count = 0; 
  
@@ -685,7 +720,7 @@ void LoadCatalog(const char *url) {
             SeparateTags(current_entries[i].summary); 
         }
 
-        current_state = STATE_BROWSING;         
+        load_state = 0;
         
         if (jump_target_page >= 0) {
             current_page = jump_target_page;
@@ -706,7 +741,7 @@ void LoadCatalog(const char *url) {
         FetchThumbnailsForPage();
     } else { 
         entry_count = 0; 
-        current_state = STATE_BROWSING;
+        load_state = -1;
         Repaint();
     }
 
@@ -741,7 +776,7 @@ void PerformSearch(char *text) {
 
     if (is_opensearch_url) {
         struct MemoryStruct osd_chunk;
-        if (FetchFeed(current_search_url, servers[current_server_index].user, servers[current_server_index].pass, &osd_chunk) == 0) {
+        if (FetchFeed(current_search_url, server.user, server.pass, &osd_chunk) == 0) {
             char new_template[MAX_STR_LEN] = {0};
             if (ParseOpenSearch(osd_chunk.memory, current_search_url, new_template) == 0) {
                 strncpy(current_search_url, new_template, MAX_STR_LEN - 1);
@@ -772,16 +807,16 @@ void PerformSearch(char *text) {
         char absolute_url[MAX_STR_LEN * 2] = {0};
         char base_domain[256] = {0};
         
-        const char *proto_end = strstr(servers[current_server_index].url, "://");
+        const char *proto_end = strstr(server.url, "://");
         if (proto_end) {
             const char *path_start = strchr(proto_end + 3, '/');
             if (path_start) {
-                strncpy(base_domain, servers[current_server_index].url, path_start - servers[current_server_index].url);
+                strncpy(base_domain, server.url, path_start - server.url);
             } else {
-                strcpy(base_domain, servers[current_server_index].url);
+                strcpy(base_domain, server.url);
             }
         } else {
-            strcpy(base_domain, servers[current_server_index].url);
+            strcpy(base_domain, server.url);
         }
         
         if (final_url[0] == '/') {
@@ -800,186 +835,145 @@ void PerformSearch(char *text) {
     LoadCatalog(final_url);
 }
 
-void DrawMainMenu() {
-    SetPanelType(0); nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0;
-    int margin = sys_width / 20, gap = sys_height / 60, hh = sys_height / 14, row_h = sys_height / 12;
+// --- Settings ---
+static void SettingsLayout(int *gap, int *row_h, int *box_x, int *box_w, int *y) {
+    *gap = sys_height / 40; *row_h = sys_height / 12;
+    *box_x = sys_width / 4; *box_w = sys_width - *box_x - (sys_width / 10);
+    *y = sys_height / 10;
+}
+
+void OpenSettings() {
+    temp_server = server;
+    if (temp_server.url[0] == '\0') strcpy(temp_server.url, "http://");
+    current_state = STATE_SETTINGS;
+    Repaint();
+}
+
+void DrawSettings() {
+    int gap, row_h, box_x, box_w, y;
+    SettingsLayout(&gap, &row_h, &box_x, &box_w, &y);
     SetTextFont(48, 0x000000); 
-    DrawTextRect(0, gap, sys_width, 60, "OPDS Library", ALIGN_CENTER);
-    DrawLine(margin, hh, sys_width - margin, hh, 0x000000);
-    int y = hh + gap; SetTextFont(36, 0x000000);
-    for (int i = 0; i < server_count; i++) {
-        char buf[300]; snprintf(buf, sizeof(buf), "%d. %s", i + 1, servers[i].name);
-        DrawTextRect(margin * 2, y + (row_h / 4), sys_width - (margin * 4), 50, buf, ALIGN_LEFT);
-        DrawLine(margin * 2, y + row_h, sys_width - (margin * 2), y + row_h, 0xAAAAAA);
-        y += row_h; 
-    }
-    y += gap; 
-    DrawButton(margin * 2, y, sys_width - (margin * 4), row_h, "+ Add New Server", 0);
-    DrawButton(margin * 2, y + row_h + gap, sys_width - (margin * 4), row_h, "Exit Application", 2);
+    DrawTextRect(0, gap, sys_width, 60, "Calibre Server", ALIGN_CENTER);
 
-    SetTextFont(24, 0x555555); 
-    DrawTextRect(0, sys_height - 40, sys_width, 30, "v1.0", ALIGN_CENTER);
-}
-
-void HandleMainMenuTouch(int x, int y) {
-    int margin = sys_width / 20, gap = sys_height / 60, hh = sys_height / 14, row_h = sys_height / 12, list_y = hh + gap;
-    for (int i = 0; i < server_count; i++) {
-        if (y >= list_y && y <= list_y + row_h) {
-            FlashArea(margin * 2, list_y, sys_width - (margin * 4), row_h);
-            current_server_index = i; 
-            strncpy(current_host, servers[i].url, MAX_STR_LEN - 1);
-            current_state = STATE_SERVER_OPTIONS; Repaint(); return; 
-        } 
-        list_y += row_h;
-    }
-    if (y >= list_y + gap && y <= list_y + row_h + gap) {
-        FlashArea(margin * 2, list_y + gap, sys_width - (margin * 4), row_h);
-        memset(&temp_server, 0, sizeof(OPDSServer)); 
-        temp_server.fetch_thumbs = 1; 
-        temp_server.catalog_rows = 10;
-        editing_server_index = -1;
-        current_state = STATE_SERVER_FORM; Repaint(); return; 
-    } 
-    if (y >= list_y + row_h + (gap * 2)) {
-        FlashArea(margin * 2, list_y + row_h + (gap * 2), sys_width - (margin * 4), row_h);
-
-        Message(ICON_INFORMATION, "Exiting", "Cleaning up...", 0); Repaint();
-        ManageImageCache(); TriggerLibraryRefresh(); CloseApp(); 
-    }
-}
-
-void DrawServerOptions() {
-    int gap = sys_height / 40;
-    int row_h = sys_height / 12;
-    int bw = sys_width - (sys_width / 4);
-    int bx = sys_width / 8;
-    int m = sys_width / 20;
-
-    SetTextFont(48, 0x000000); 
-    DrawTextRect(0, gap, sys_width, 60, servers[current_server_index].name, ALIGN_CENTER);
-
-    int top_y = sys_height / 5;
-    DrawButton(bx, top_y, bw, row_h, "Browse Catalog", 0);
-    DrawButton(bx, top_y + row_h + gap, bw, row_h, "Edit Details", 0);
-
-    int mid_y = sys_height / 2;
-    DrawButton(bx, mid_y, bw, row_h, "Delete Server", 2);
-
-    DrawButton(m, sys_height - 110, sys_width - (m * 2), 90, "Main Menu", 1);
-}
-
-void HandleServerOptionsTouch(int x, int y) {
-    int gap = sys_height / 40;
-    int row_h = sys_height / 12;
-    int top_y = sys_height / 5;
-    int mid_y = sys_height / 2;
-    int bw = sys_width - (sys_width / 4);
-    int bx = sys_width / 8;
-    int m = sys_width / 20;
-
-    if (y >= top_y && y <= top_y + row_h) {
-        FlashArea(bx, top_y, bw, row_h);
-        nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0; 
-        LoadCatalog(servers[current_server_index].url); return; 
-    }
-    if (y >= top_y + row_h + gap && y <= top_y + (row_h * 2) + gap) {
-        FlashArea(bx, top_y + row_h + gap, bw, row_h);
-        editing_server_index = current_server_index; memcpy(&temp_server, &servers[current_server_index], sizeof(OPDSServer));
-        current_state = STATE_SERVER_FORM; Repaint(); return;
-    }
-    if (y >= mid_y && y <= mid_y + row_h) {
-        FlashArea(bx, mid_y, bw, row_h);
-        for (int i = current_server_index; i < server_count - 1; i++) servers[i] = servers[i + 1];
-        server_count--; SaveServers(); current_state = STATE_MAIN_MENU; Repaint(); return;
-    }
-    if (y >= sys_height - 110 && y <= sys_height - 20) {
-        FlashArea(m, sys_height - 110, sys_width - (m * 2), 90);
-        current_state = STATE_MAIN_MENU; Repaint(); return; 
-    }
-}
-
-void DrawServerForm() {
-    int gap = sys_height / 40, row_h = sys_height / 12, box_x = sys_width / 4, box_w = sys_width - box_x - (sys_width / 10), y = (sys_height / 10);
-    SetTextFont(48, 0x000000); 
-    DrawTextRect(0, gap, sys_width, 60, (editing_server_index >= 0) ? "Edit Server" : "Add Server", ALIGN_CENTER);
-    SetTextFont(36, 0x000000); 
+    const char *labels[] = {"URL:", "User:", "Password:", "Covers:", "Rows:"};
+    char *vals[] = {temp_server.url, temp_server.user, temp_server.pass};
     
-    const char *labels[] = {"Name:", "URL:", "User:", "Pass:", "Thumbs:", "Rows:"};
-    char *vals[] = {temp_server.name, temp_server.url, temp_server.user, temp_server.pass};
-    
-    for(int i=0; i<6; i++) {
-        DrawTextRect(20, y + (gap / 2), box_x - 30, 40, labels[i], ALIGN_LEFT); 
-        if (i < 4) {
+    for (int i = 0; i < 5; i++) {
+        int text_y = y + (row_h / 2) - 20;
+        SetTextFont(36, 0x000000); 
+        DrawTextRect(20, text_y, box_x - 30, 40, labels[i], ALIGN_LEFT); 
+        if (i < 3) {
+            char masked[MAX_STR_LEN] = {0};
+            if (i == 2) memset(masked, '*', strlen(vals[i]));
             DrawRect(box_x, y, box_w, row_h, 0x000000);
-            if (i == 3) {
-                char m[256] = {0}; for(size_t j=0; j<strlen(vals[i]); j++) m[j] = '*';
-                DrawTextRect(box_x + 15, y + (gap / 2), box_w - 30, 40, m, ALIGN_LEFT);
-            } else { DrawTextRect(box_x + 15, y + (gap / 2), box_w - 30, 40, vals[i], ALIGN_LEFT); }
-        } else if (i == 4) {
-            DrawRect(box_x, y + (row_h / 2) - 20, 40, 40, 0x000000);
-            if (temp_server.fetch_thumbs) FillArea(box_x + 5, y + (row_h / 2) - 15, 30, 30, 0x555555); 
-        } else if (i == 5) {
-            DrawRect(box_x, y, 60, row_h, 0x000000);
-            SetTextFont(36, 0x000000);
-            DrawTextRect(box_x, y + (row_h / 2) - 20, 60, 40, "-", ALIGN_CENTER);
-            
+            DrawTextRect(box_x + 15, text_y, box_w - 30, 40, i == 2 ? masked : vals[i], ALIGN_LEFT | DOTS);
+        } else if (i == 3) {
+            DrawRect(box_x, text_y, 40, 40, 0x000000);
+            if (temp_server.fetch_thumbs) FillArea(box_x + 5, text_y + 5, 30, 30, 0x000000); 
+        } else {
             char r_buf[16]; snprintf(r_buf, sizeof(r_buf), "%d", temp_server.catalog_rows);
-            DrawTextRect(box_x + 70, y + (row_h / 2) - 20, box_w - 140, 40, r_buf, ALIGN_CENTER);
-            
-            DrawRect(box_x + box_w - 60, y, 60, row_h, 0x000000);
-            DrawTextRect(box_x + box_w - 60, y + (row_h / 2) - 20, 60, 40, "+", ALIGN_CENTER);
+            DrawRect(box_x, y, row_h, row_h, 0x000000);
+            DrawTextRect(box_x, text_y, row_h, 40, "-", ALIGN_CENTER);
+            DrawTextRect(box_x + row_h, text_y, box_w - (row_h * 2), 40, r_buf, ALIGN_CENTER);
+            DrawRect(box_x + box_w - row_h, y, row_h, row_h, 0x000000);
+            DrawTextRect(box_x + box_w - row_h, text_y, row_h, 40, "+", ALIGN_CENTER);
         }
         y += row_h + gap;
     }
     y += gap; 
-    DrawButton(20, y, (sys_width / 2) - 40, row_h, "CANCEL", 0);
-    DrawButton(sys_width / 2 + 20, y, (sys_width / 2) - 40, row_h, "SAVE", 1);
+    DrawButton(20, y, (sys_width / 2) - 40, row_h, server.url[0] ? "Cancel" : "Exit", 0);
+    DrawButton(sys_width / 2 + 20, y, (sys_width / 2) - 40, row_h, "Save", 1);
 }
 
-void HandleServerFormTouch(int x, int y) {
-    int gap = sys_height / 40, row_h = sys_height / 12, ly = (sys_height / 10);
-    int box_x = sys_width / 4, box_w = sys_width - box_x - (sys_width / 10);
-    
-    if (y >= ly && y <= ly + row_h) { FlashArea(box_x, ly, box_w, row_h); OpenKeyboard("Name", temp_server.name, MAX_STR_LEN - 1, 0, KbdCallback); return; } ly += row_h + gap;
-    if (y >= ly && y <= ly + row_h) { FlashArea(box_x, ly, box_w, row_h); OpenKeyboard("URL", temp_server.url, MAX_STR_LEN - 1, 0, KbdCallback); return; } ly += row_h + gap;
-    if (y >= ly && y <= ly + row_h) { FlashArea(box_x, ly, box_w, row_h); OpenKeyboard("User", temp_server.user, MAX_STR_LEN - 1, 0, KbdCallback); return; } ly += row_h + gap;
-    if (y >= ly && y <= ly + row_h) { FlashArea(box_x, ly, box_w, row_h); OpenKeyboard("Pass", temp_server.pass, MAX_STR_LEN - 1, 0, KbdCallback); return; } ly += row_h + gap;
-    
-    if (y >= ly && y <= ly + row_h) { FlashArea(box_x, ly + (row_h / 2) - 20, 40, 40); temp_server.fetch_thumbs = !temp_server.fetch_thumbs; Repaint(); return; } ly += row_h + gap;
-    
-    if (y >= ly && y <= ly + row_h) { 
-        if (x >= box_x && x <= box_x + 60) {
-            FlashArea(box_x, ly, 60, row_h);
-            if (temp_server.catalog_rows > 4) temp_server.catalog_rows--; // Lower limit is now 4
-            Repaint(); return;
-        } else if (x >= box_x + box_w - 60 && x <= box_x + box_w) {
-            FlashArea(box_x + box_w - 60, ly, 60, row_h);
-            if (temp_server.catalog_rows < 10) temp_server.catalog_rows++;
-            Repaint(); return;
+static void CancelSettings() {
+    if (server.url[0] == '\0') { CloseApp(); return; }
+    current_state = STATE_BROWSING;
+    Repaint();
+}
+
+static void ApplySettings() {
+    const char *rest = strstr(temp_server.url, "://");
+    if (temp_server.url[0] == '\0' || (rest && rest[3] == '\0')) {
+        Message(ICON_INFORMATION, "URL missing", "Please enter the OPDS address of your Calibre server.", 3000);
+        Repaint();
+        return;
+    }
+    if (!rest) {
+        char with_scheme[MAX_STR_LEN + 8];
+        snprintf(with_scheme, sizeof(with_scheme), "http://%s", temp_server.url);
+        strncpy(temp_server.url, with_scheme, MAX_STR_LEN - 1);
+    }
+    server = temp_server;
+    SaveSettings();
+    OpenCatalogRoot();
+}
+
+void HandleSettingsTouch(int x, int y) {
+    int gap, row_h, box_x, box_w, ly;
+    SettingsLayout(&gap, &row_h, &box_x, &box_w, &ly);
+
+    const char *titles[] = {"URL", "User", "Password"};
+    char *vals[] = {temp_server.url, temp_server.user, temp_server.pass};
+    for (int i = 0; i < 3; i++) {
+        if (y >= ly && y <= ly + row_h) {
+            FlashArea(box_x, ly, box_w, row_h);
+            OpenKeyboard(titles[i], vals[i], MAX_STR_LEN - 1, 0, KbdCallback);
+            return;
         }
+        ly += row_h + gap;
+    }
+
+    if (y >= ly && y <= ly + row_h) { temp_server.fetch_thumbs = !temp_server.fetch_thumbs; Repaint(); return; }
+    ly += row_h + gap;
+
+    if (y >= ly && y <= ly + row_h) {
+        if (x >= box_x && x <= box_x + row_h && temp_server.catalog_rows > 4) { temp_server.catalog_rows--; Repaint(); }
+        else if (x >= box_x + box_w - row_h && x <= box_x + box_w && temp_server.catalog_rows < 10) { temp_server.catalog_rows++; Repaint(); }
+        return;
     }
     ly += row_h + (gap * 2);
 
     if (y >= ly && y <= ly + row_h) {
         if (x < sys_width / 2) {
             FlashArea(20, ly, (sys_width / 2) - 40, row_h);
+            CancelSettings();
         } else {
             FlashArea(sys_width / 2 + 20, ly, (sys_width / 2) - 40, row_h);
-            if (strlen(temp_server.name) > 0) {
-                if (editing_server_index >= 0) servers[editing_server_index] = temp_server;
-                else if (server_count < MAX_SERVERS) servers[server_count++] = temp_server;
-                SaveServers();
-            }
+            ApplySettings();
         }
-        current_state = STATE_MAIN_MENU; Repaint();
     }
+}
+
+// --- Catalog Header ---
+// [Exit|Back]  title  [Search] [Settings|Home]
+// The first option of each pair is shown at the top level of the catalog.
+typedef struct { int btn_w, btn_h, btn_y, left_x, search_x, right_x, title_x, title_w; } HeaderLayout;
+
+static HeaderLayout GetHeaderLayout() {
+    HeaderLayout l;
+    int hh = sys_height / 14;
+    l.btn_w = sys_width / 7; l.btn_h = hh * 2 / 3; l.btn_y = hh / 6;
+    l.left_x = 10;
+    l.right_x = sys_width - l.btn_w - 10;
+    l.search_x = l.right_x - l.btn_w - 10;
+    l.title_x = l.left_x + l.btn_w + 20;
+    l.title_w = l.search_x - l.title_x - 20;
+    return l;
+}
+
+static void DrawHeaderButton(int x, const HeaderLayout *l, const char *text) {
+    int size = sys_width / 42;
+    if (size < 18) size = 18;
+    FillArea(x, l->btn_y, l->btn_w, l->btn_h, 0xDDDDDD);
+    DrawRect(x, l->btn_y, l->btn_w, l->btn_h, 0x000000);
+    SetTextFont(size, 0x000000);
+    DrawTextRect(x, l->btn_y + (l->btn_h - size * 5 / 4) / 2, l->btn_w, size * 5 / 4, text, ALIGN_CENTER);
 }
 
 void DrawBrowsingView() {
     int is_dark = IsDarkMode();
     int top_bg = is_dark ? 0xDDDDDD : 0x000000;
     int top_fg = is_dark ? 0x000000 : 0xFFFFFF;
-    int top_sub_fg = is_dark ? 0x555555 : 0xCCCCCC;
 
     int entries_per_page = GetCatalogRows();
     int hh = sys_height / 14, row_h = sys_height / 13, gap = sys_height / 60;
@@ -987,34 +981,28 @@ void DrawBrowsingView() {
 
     FillArea(0, 0, sys_width, hh, top_bg);
     
-    int btn_w = sys_width / 9;
-    if (btn_w < 100) btn_w = 100; 
-    int btn_h = hh / 2, btn_y = hh / 4;
-
-    int back_x = sys_width - btn_w - 10;
-    int home_x = back_x - btn_w - 10;
-    int search_x = home_x - btn_w - 10;
-    int exit_x = 10;
-    int title_x = exit_x + btn_w + 20, title_w = search_x - title_x - 20;
-
-    SetTextFont(24, top_sub_fg);
-    const char *display_title = (strlen(current_feed_title) > 0) ? current_feed_title : last_loaded_url;
-    DrawTextRect(title_x, (hh / 2) + 5, title_w, 30, display_title, ALIGN_LEFT | DOTS);
-
+    HeaderLayout l = GetHeaderLayout();
+    int at_root = (nav_stack_ptr == 0);
     SetTextFont(36, top_fg); 
-    DrawTextRect(title_x, hh / 6, title_w, 40, "Catalog", ALIGN_LEFT | DOTS);
+    DrawTextRect(l.title_x, (hh / 2) - 22, l.title_w, 44, current_feed_title[0] ? current_feed_title : "Calibre", ALIGN_CENTER | DOTS);
 
-    DrawButton(search_x, btn_y, btn_w, btn_h, "SEARCH", 0);
-    DrawButton(home_x, btn_y, btn_w, btn_h, "HOME", 0); 
-    DrawButton(back_x, btn_y, btn_w, btn_h, "BACK", 0); 
-    DrawButton(exit_x, btn_y, btn_w, btn_h, "EXIT", 2);
+    DrawHeaderButton(l.left_x, &l, at_root ? "Exit" : "Back");
+    DrawHeaderButton(l.search_x, &l, "Search");
+    DrawHeaderButton(l.right_x, &l, at_root ? "Settings" : "Home");
 
     int list_start_y = hh + gap;
     int list_avail_h = (footer_y - 55) - list_start_y;
     int dynamic_row_h = list_avail_h / entries_per_page;
     int y = list_start_y; 
     
-    if (entry_count == 0) { 
+    if (load_state == 1) {
+        SetTextFont(36, 0x000000);
+        DrawTextRect(0, sys_height / 3, sys_width, 60, "Connecting...", ALIGN_CENTER); 
+    } else if (load_state == -1) {
+        SetTextFont(36, 0x000000);
+        DrawTextRect(40, sys_height / 3, sys_width - 80, 120, "Could not load the catalog. Please check Wi-Fi, the server and your settings.", ALIGN_CENTER); 
+        DrawButton(sys_width / 4, sys_height / 2, sys_width / 2, row_h, "Try Again", 1);
+    } else if (entry_count == 0) { 
         SetTextFont(36, 0x000000);
         DrawTextRect(0, sys_height / 3, sys_width, 60, "No items found.", ALIGN_CENTER); 
     } else {
@@ -1040,7 +1028,7 @@ void DrawBrowsingView() {
 
             if (current_entries[i].is_book) {
                 int b_x = 20 + ((icon_h - book_w) / 2);
-                if (servers[current_server_index].fetch_thumbs && list_thumbs[i]) DrawSmartBitmap(b_x, icon_y, book_w, icon_h, list_thumbs[i], STRETCH, 1);
+                if (server.fetch_thumbs && list_thumbs[i]) DrawSmartBitmap(b_x, icon_y, book_w, icon_h, list_thumbs[i], STRETCH, 1);
                 else if (book_fallback_bmp) DrawSmartBitmap(b_x, icon_y, book_w, icon_h, book_fallback_bmp, STRETCH, 0);
                 else { FillArea(b_x, icon_y, book_w, icon_h, 0xDDDDDD); DrawRect(b_x, icon_y, book_w, icon_h, 0x000000); }
             } else {
@@ -1163,27 +1151,27 @@ void HandleBrowsingTouch(int x, int y) {
     int hh = sys_height / 14, row_h = sys_height / 13, gap = sys_height / 60, footer_y = sys_height - row_h - 10;
 
     if (y <= hh) {
-        int btn_w = sys_width / 9; if (btn_w < 100) btn_w = 100;
-        int btn_h = hh / 2, btn_y = hh / 4;
-        int back_x = sys_width - btn_w - 10, home_x = back_x - btn_w - 10, search_x = home_x - btn_w - 10, exit_x = 10;
-        int title_x = exit_x + btn_w + 20, title_w = search_x - title_x - 20;
+        HeaderLayout l = GetHeaderLayout();
+        int at_root = (nav_stack_ptr == 0);
 
-        if (x >= search_x && x <= search_x + btn_w) {
-            FlashArea(search_x, btn_y, btn_w, btn_h);
+        if (x >= l.search_x && x <= l.search_x + l.btn_w) {
+            FlashArea(l.search_x, l.btn_y, l.btn_w, l.btn_h);
             memset(search_input_buffer, 0, sizeof(search_input_buffer));
             OpenKeyboard("Search Catalog:", search_input_buffer, 255, 0, PerformSearch);
-        } else if (x >= home_x && x <= home_x + btn_w) { 
-            FlashArea(home_x, btn_y, btn_w, btn_h);
-            nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_page = 0; LoadCatalog(servers[current_server_index].url); 
-        } else if (x >= back_x && x <= back_x + btn_w) { 
-            FlashArea(back_x, btn_y, btn_w, btn_h);
+        } else if (x >= l.right_x) { 
+            FlashArea(l.right_x, l.btn_y, l.btn_w, l.btn_h);
+            if (at_root) OpenSettings(); else OpenCatalogRoot();
+        } else if (x <= l.left_x + l.btn_w) { 
+            FlashArea(l.left_x, l.btn_y, l.btn_w, l.btn_h);
             GoBackInHierarchy(); 
-        } else if (x >= exit_x && x <= exit_x + btn_w) { 
-            FlashArea(exit_x, btn_y, btn_w, btn_h);
-            Message(ICON_INFORMATION, "Exiting", "Cleaning up...", 0); Repaint(); ManageImageCache(); TriggerLibraryRefresh(); CloseApp(); 
-        } else if (x >= title_x && x <= title_x + title_w) {
-            FlashArea(title_x, hh / 6, title_w, 40); 
-            nav_stack_ptr = 0; page_stack_ptr = 0; current_global_offset = 0; current_state = STATE_SERVER_OPTIONS; Repaint();
+        }
+        return;
+    }
+
+    if (load_state != 0) {
+        if (load_state == -1 && y >= sys_height / 2 && y <= sys_height / 2 + row_h) {
+            FlashArea(sys_width / 4, sys_height / 2, sys_width / 2, row_h);
+            LoadCatalog(last_loaded_url);
         }
         return;
     }
@@ -1233,12 +1221,12 @@ void HandleBrowsingTouch(int x, int y) {
                     char c_path[MAX_STR_LEN]; snprintf(c_path, sizeof(c_path), "%scache_%lu.jpg", IMAGES_DIR, hash_str(e->cover_url));
                     if (EnsureNetwork() == 0) {
                         struct stat st; 
-                        if (stat(c_path, &st) == 0 || DownloadImage(e->cover_url, c_path, servers[current_server_index].user, servers[current_server_index].pass) == 0) {
+                        if (stat(c_path, &st) == 0 || DownloadImage(e->cover_url, c_path, server.user, server.pass) == 0) {
                             current_cover_bmp = LoadCoverSTB(c_path);
                         }
                     }
                 }
-                summary_scroll_y = 0; current_state = STATE_BOOK_DETAILS; Repaint();
+                summary_scroll_y = 0; saved_format = -1; current_state = STATE_BOOK_DETAILS; Repaint();
             } 
             return;
         } 
@@ -1265,11 +1253,16 @@ void DrawBookDetails() {
     
     int by = thumb_y + thumb_h + 40;
     for (int i = 0; i < e->format_count; i++) {
-        char b[64]; snprintf(b, sizeof(b), "Download %s", e->formats[i].label);
+        char b[96];
+        if (i == saved_format) snprintf(b, sizeof(b), "Saved to library");
+        else snprintf(b, sizeof(b), "Download %s", e->formats[i].label);
         DrawButton(m, by, sys_width - (m * 2), 90, b, 0); by += 110;
     }
     DrawButton(m, sys_height - 110, sys_width - (m * 2), 90, "Back", 1); 
-    SoftUpdate();
+}
+
+static void CloseBookDetails() {
+    UnloadGlobalCover(); current_state = STATE_BROWSING; Repaint(); 
 }
 
 void HandleBookDetailsTouch(int x, int y) {
@@ -1284,20 +1277,36 @@ void HandleBookDetailsTouch(int x, int y) {
             char tmp_fname[MAX_STR_LEN], server_fname[256] = {0}; 
             snprintf(tmp_fname, sizeof(tmp_fname), "dl_%ld.tmp", (long)time(NULL));
             char tmp_path[MAX_STR_LEN]; snprintf(tmp_path, sizeof(tmp_path), "%s%s", BOOKS_DIR, tmp_fname);
-            Repaint(); 
+            BeginDownloadProgress(m, by, sys_width - (m * 2), 90);
             
-            int res = DownloadBook(e->formats[i].url, tmp_path, server_fname, servers[current_server_index].user, servers[current_server_index].pass);
+            int res = DownloadBook(e->formats[i].url, tmp_path, server_fname, server.user, server.pass);
             if (res == 0) { 
-                if (strlen(server_fname) == 0) snprintf(server_fname, sizeof(server_fname), "%s.%s", e->title, e->formats[i].label);
-                for(size_t j=0; server_fname[j]; j++) { if(server_fname[j] == '/' || server_fname[j] == '\\' || server_fname[j] == ':') server_fname[j] = '-'; }
+                if (strlen(server_fname) == 0) snprintf(server_fname, sizeof(server_fname), "%.180s.%s", e->title, e->formats[i].label);
+                // Replace everything the FAT file system does not accept
+                for (size_t j = 0; server_fname[j]; j++) { if (strchr("/\\:*?\"<>|", server_fname[j])) server_fname[j] = '-'; }
                 char final_path[MAX_STR_LEN]; snprintf(final_path, sizeof(final_path), "%s%s", BOOKS_DIR, server_fname);
-                rename(tmp_path, final_path); TriggerLibraryRefresh(); Message(ICON_INFORMATION, "Success", "Book saved to library.", 2000); 
-            } else { remove(tmp_path); Message(ICON_ERROR, "Failed", "Download error.", 3000); }
+                if (rename(tmp_path, final_path) == 0) {
+                    AddBookToLibrary(final_path);
+                    saved_format = i;
+                    DrawButton(m, by, sys_width - (m * 2), 90, "Saved to library", 0);
+                    PartialUpdate(m, by, sys_width - (m * 2), 90);
+                    return;
+                }
+            }
+            remove(tmp_path); Message(ICON_ERROR, "Failed", "Download error.", 3000);
             Repaint(); return;
         } by += 110;
     }
     if (y >= sys_height - 110) { 
         FlashArea(m, sys_height - 110, sys_width - (m * 2), 90);
-        UnloadGlobalCover(); current_state = STATE_BROWSING; Repaint(); 
+        CloseBookDetails();
+    }
+}
+
+void HandleBackKey() {
+    switch (current_state) {
+        case STATE_SETTINGS:     CancelSettings(); break;
+        case STATE_BROWSING:     GoBackInHierarchy(); break;
+        case STATE_BOOK_DETAILS: CloseBookDetails(); break;
     }
 }

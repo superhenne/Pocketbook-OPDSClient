@@ -72,9 +72,7 @@ static int DebugCallback(CURL *handle, curl_infotype type, char *data, size_t si
 
 // Progress callback to update the UI
 static int ProgressCallback(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow) {
-    if (dltotal > 0) {
-        ShowDownloadProgress((long long)dltotal, (long long)dlnow);
-    }
+    ShowDownloadProgress((long long)dltotal, (long long)dlnow);
     return CheckDownloadCancel();
 }
 
@@ -150,6 +148,7 @@ int FetchFeed(const char *url, const char *user, const char *pass, struct Memory
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)chunk);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, APP_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L); // Do not mistake error pages for content
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, DebugCallback);
@@ -167,7 +166,13 @@ int FetchFeed(const char *url, const char *user, const char *pass, struct Memory
     curl_easy_cleanup(curl);
     LogDebug("================ NETWORK REQUEST END ================");
 
-    return (res == CURLE_OK) ? 0 : -1;
+    if (res != CURLE_OK) {
+        snprintf(msg, sizeof(msg), "FAILED: %s", curl_easy_strerror(res)); LogDebug(msg);
+        free(chunk->memory);
+        chunk->memory = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 int DownloadBook(const char *url, const char *filepath, char *server_fname, const char *user, const char *pass) {
@@ -199,6 +204,7 @@ int DownloadBook(const char *url, const char *filepath, char *server_fname, cons
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, APP_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L); // Do not mistake error pages for content
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, DebugCallback);
@@ -250,6 +256,7 @@ int DownloadImage(const char *url, const char *filepath, const char *user, const
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, APP_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L); // Do not mistake error pages for content
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
