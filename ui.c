@@ -53,7 +53,6 @@ static int start_tab = -1; // Tab shown at startup, -1 = the start page itself
 static char root_search_url[MAX_STR_LEN] = {0};
 static int root_is_opensearch = 0;
 
-static int saved_format = -1; // Format of the open book that was just downloaded
 
 extern void LogDebug(const char *msg);
 extern int is_opensearch_url;
@@ -279,29 +278,55 @@ ibitmap* LoadCoverSTB(const char *path) {
     return bm;
 }
 
+// Check mark: this book is already on the reader
+static void DrawCheckMark(int x, int y, int size) {
+    int thick = size / 5, y0 = y + size * 5 / 10, x1 = x + size * 3 / 10, y1 = y + size * 8 / 10;
+    for (int px = x; px < x + size; px++) {
+        int py = (px < x1) ? y0 + (px - x) : y1 - (px - x1);
+        FillArea(px, py - thick / 2, 2, thick, 0x000000);
+    }
+}
+
 // --- Download Progress ---
-// Drawn inside the tapped download button. E-ink flickers when something is erased, so
-// after the first drawing the bar only grows: in 10 steps, black on white, and without a
-// number that would have to be wiped each time.
+// Drawn next to the download button, which itself never changes. E-ink flickers when
+// something is erased, so the bar only grows: in 10 steps, black on white.
 #define PROGRESS_STEPS 10
-static int dl_x, dl_y, dl_w, dl_h, dl_step;
+#define BAR_H 24
+static int dl_x, dl_y, dl_w, dl_step;
 
-void BeginDownloadProgress(int x, int y, int w, int h) {
-    dl_x = x; dl_y = y; dl_w = w; dl_h = h; dl_step = 0;
+typedef struct { int x, y, w, h, status_x, status_w; } DownloadRow;
 
-    FillArea(x, y, w, h, 0xFFFFFF);
-    DrawRect(x, y, w, h, 0x000000);
-    SetTextFont(36, 0x000000);
-    DrawTextRect(x + 20, y + 10, w - 40, 40, "Downloading...", ALIGN_CENTER);
-    DrawRect(x + 20, y + h - 30, w - 40, 18, 0x000000);
-    PartialUpdate(x, y, w, h);
+// Download button and, to its right, the space for progress and status
+static DownloadRow GetDownloadRow(int index) {
+    DownloadRow r;
+    int m = sys_width / 20, thumb_w = sys_width / 3;
+    r.x = m; r.w = thumb_w > 320 ? thumb_w : 320; r.h = 90;
+    r.y = m + 180 + (int)(thumb_w * 1.4) + 40 + index * 110;
+    r.status_x = r.x + r.w + m; r.status_w = sys_width - m - r.status_x;
+    return r;
+}
+
+static void BeginDownloadProgress(const DownloadRow *r) {
+    dl_x = r->status_x; dl_w = r->status_w; dl_y = r->y + r->h - BAR_H - 8; dl_step = 0;
+    // Clears "On this device" when a book is downloaded again
+    FillArea(r->status_x, r->y, r->status_w, r->h, 0xFFFFFF);
+    DrawRect(dl_x, dl_y, dl_w, BAR_H, 0x000000);
+    PartialUpdateBW(r->status_x, r->y, r->status_w, r->h);
+}
+
+static void GrowProgressBar(int step) {
+    int from = (dl_w - 4) * dl_step / PROGRESS_STEPS, to = (dl_w - 4) * step / PROGRESS_STEPS;
+    if (to <= from) return;
+    dl_step = step;
+    FillArea(dl_x + 2 + from, dl_y + 2, to - from, BAR_H - 4, 0x000000);
+    PartialUpdateBW(dl_x + 2 + from, dl_y + 2, to - from, BAR_H - 4);
 }
 
 void ShowDownloadProgress(long long total, long long current) {
     static struct timespec last;
     if (total <= 0) return; // The server did not announce the size
     int step = (int)(current * PROGRESS_STEPS / total);
-    if (step <= dl_step || step >= PROGRESS_STEPS) return; // The last step is the "Saved" button
+    if (step <= dl_step || step >= PROGRESS_STEPS) return; // The last step is drawn when the file is saved
 
     // Fast downloads skip steps instead of queueing screen updates
     struct timespec now;
@@ -309,11 +334,7 @@ void ShowDownloadProgress(long long total, long long current) {
     if (dl_step > 0 && (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 < 1000) return;
     last = now;
 
-    int bar_x = dl_x + 22, bar_w = dl_w - 44;
-    int from = bar_w * dl_step / PROGRESS_STEPS, to = bar_w * step / PROGRESS_STEPS;
-    dl_step = step;
-    FillArea(bar_x + from, dl_y + dl_h - 28, to - from, 14, 0x000000);
-    PartialUpdateBW(bar_x + from, dl_y + dl_h - 28, to - from, 14);
+    GrowProgressBar(step);
 }
 
 int CheckDownloadCancel() { return 0; }
@@ -673,6 +694,25 @@ void FetchThumbnailsForPage() {
     }
 }
 
+// Calibre calls its categories "By Authors", in German "Von Autoren"
+static const char *WithoutBy(const char *name) {
+    static const char *prefixes[] = {"By ", "Von ", "Nach "};
+    for (int i = 0; i < 3; i++) {
+        size_t len = strlen(prefixes[i]);
+        if (strncasecmp(name, prefixes[i], len) == 0 && name[len]) return name + len;
+    }
+    return name;
+}
+
+// Calibre's titles are paths like "calibre Library :: By Authors": keep the last part
+static void ShortenFeedTitle() {
+    const char *last = NULL;
+    for (const char *p = strstr(current_feed_title, " :: "); p; p = strstr(p + 4, " :: ")) last = p + 4;
+    if (!last || !last[0]) return;
+    last = WithoutBy(last);
+    memmove(current_feed_title, last, strlen(last) + 1);
+}
+
 // Downloads a feed into current_entries without drawing the result
 static int FetchEntries(const char *url) {
     // Remember the target first, so that "Try Again" works after a failure
@@ -712,8 +752,14 @@ static int FetchEntries(const char *url) {
     free(chunk.memory);
  
     StripHTML(current_feed_title);
+    ShortenFeedTitle();
+    int is_start_page = strcmp(last_loaded_url, server.url) == 0;
     for (int i = 0; i < entry_count; i++) {
         StripHTML(current_entries[i].title);
+        if (is_start_page && !current_entries[i].is_book) {
+            const char *name = WithoutBy(current_entries[i].title);
+            memmove(current_entries[i].title, name, strlen(name) + 1);
+        }
         StripHTML(current_entries[i].author);
         StripHTML(current_entries[i].summary);
         SeparateTags(current_entries[i].summary); 
@@ -805,11 +851,7 @@ static int BuildTabs() {
             if (!e->nav_url[0] || CategoryRank(e) != rank) continue;
             if (rank == 0) has_newest = 1;
 
-            // Calibre calls them "By Authors" / "Nach Autoren"
-            const char *label = e->title;
-            if (strncmp(label, "By ", 3) == 0) label += 3;
-            else if (strncmp(label, "Nach ", 5) == 0) label += 5;
-            snprintf(tabs[tab_count].label, sizeof(tabs[0].label), "%.60s", label);
+            snprintf(tabs[tab_count].label, sizeof(tabs[0].label), "%.60s", e->title);
             strcpy(tabs[tab_count].url, e->nav_url);
             tab_count++;
         }
@@ -1083,17 +1125,6 @@ static void DrawHeaderButton(int x, const HeaderLayout *l, const char *text) {
     DrawTextRect(x, l->btn_y + (l->btn_h - size * 5 / 4) / 2, l->btn_w, size * 5 / 4, text, ALIGN_CENTER);
 }
 
-// White check mark on a black square: this book is already on the reader
-static void DrawOnDeviceMark(int x, int y, int size) {
-    FillArea(x, y, size, size, 0x000000);
-    int thick = size / 8 + 1, x0 = x + size * 2 / 10, y0 = y + size * 5 / 10;
-    int x1 = x + size * 4 / 10, y1 = y + size * 7 / 10, x2 = x + size * 8 / 10;
-    for (int px = x0; px < x2; px++) {
-        int py = (px < x1) ? y0 + (px - x0) : y1 - (px - x1);
-        FillArea(px, py - thick / 2, 2, thick, 0xFFFFFF);
-    }
-}
-
 void DrawBrowsingView() {
     int is_dark = IsDarkMode();
     int top_bg = is_dark ? 0xDDDDDD : 0x000000;
@@ -1155,8 +1186,8 @@ void DrawBrowsingView() {
 
             if (current_entries[i].is_book && IsOnDevice(&current_entries[i])) {
                 int size = sys_width / 26;
-                text_w -= size + 20;
-                DrawOnDeviceMark(sys_width - 20 - size, y + (dynamic_row_h - size) / 2, size);
+                text_w -= size + 30;
+                DrawCheckMark(sys_width - 30 - size, y + (dynamic_row_h - size) / 2, size);
             }
 
             if (current_entries[i].is_book) {
@@ -1371,7 +1402,7 @@ void HandleBrowsingTouch(int x, int y) {
                         }
                     }
                 }
-                summary_scroll_y = 0; saved_format = -1; current_state = STATE_BOOK_DETAILS; Repaint();
+                summary_scroll_y = 0; current_state = STATE_BOOK_DETAILS; Repaint();
             } 
             return;
         } 
@@ -1396,13 +1427,16 @@ void DrawBookDetails() {
     DrawTextRect(view_x, view_y - summary_scroll_y, view_w, 2000, e->summary, ALIGN_LEFT);
     SetClip(0, 0, sys_width, sys_height);
     
-    int by = thumb_y + thumb_h + 40;
     int on_device = IsOnDevice(e);
     for (int i = 0; i < e->format_count; i++) {
-        char b[128];
-        if (i == saved_format) snprintf(b, sizeof(b), "Saved to library");
-        else snprintf(b, sizeof(b), on_device ? "Already on device - download %s again" : "Download %s", e->formats[i].label);
-        DrawButton(m, by, sys_width - (m * 2), 90, b, 0); by += 110;
+        DownloadRow r = GetDownloadRow(i);
+        char b[96]; snprintf(b, sizeof(b), "Download %s", e->formats[i].label);
+        DrawButton(r.x, r.y, r.w, r.h, b, 0);
+        if (i == 0 && on_device) {
+            DrawCheckMark(r.status_x, r.y + 25, 40);
+            SetTextFont(36, 0x000000);
+            DrawTextRect(r.status_x + 60, r.y + 25, r.status_w - 60, 40, "On this device", ALIGN_LEFT);
+        }
     }
     DrawButton(m, sys_height - 110, sys_width - (m * 2), 90, "Back", 1); 
 }
@@ -1413,18 +1447,17 @@ static void CloseBookDetails() {
 
 void HandleBookDetailsTouch(int x, int y) {
     OPDSEntry *e = &current_entries[selected_entry_index];
-    int m = sys_width / 20, thumb_w = sys_width / 3, by = m + 180 + (int)(thumb_w * 1.4) + 40; 
+    int m = sys_width / 20;
 
     for (int i = 0; i < e->format_count; i++) {
-        if (y >= by && y <= by + 90) {
-            FlashArea(m, by, sys_width - (m * 2), 90);
+        DownloadRow r = GetDownloadRow(i);
+        if (y >= r.y && y <= r.y + r.h && x >= r.x && x <= r.x + r.w) {
+            BeginDownloadProgress(&r); // Also the feedback for the tap
             if (EnsureNetwork() != 0) { Repaint(); return; }
 
             char tmp_fname[MAX_STR_LEN], server_fname[256] = {0}; 
             snprintf(tmp_fname, sizeof(tmp_fname), "dl_%ld.tmp", (long)time(NULL));
             char tmp_path[MAX_STR_LEN]; snprintf(tmp_path, sizeof(tmp_path), "%s%s", BOOKS_DIR, tmp_fname);
-            BeginDownloadProgress(m, by, sys_width - (m * 2), 90);
-            
             int res = DownloadBook(e->formats[i].url, tmp_path, server_fname, server.user, server.pass);
             if (res == 0) { 
                 if (strlen(server_fname) == 0) snprintf(server_fname, sizeof(server_fname), "%.180s.%s", e->title, e->formats[i].label);
@@ -1434,15 +1467,16 @@ void HandleBookDetailsTouch(int x, int y) {
                 if (rename(tmp_path, final_path) == 0) {
                     AddBookToLibrary(final_path);
                     RememberDownload(e->formats[i].url, final_path);
-                    saved_format = i;
-                    DrawButton(m, by, sys_width - (m * 2), 90, "Saved to library", 0);
-                    PartialUpdate(m, by, sys_width - (m * 2), 90);
+                    GrowProgressBar(PROGRESS_STEPS);
+                    SetTextFont(36, 0x000000);
+                    DrawTextRect(r.status_x, r.y + 6, r.status_w, 42, "Saved to library", ALIGN_LEFT);
+                    PartialUpdateBW(r.status_x, r.y, r.status_w, 52);
                     return;
                 }
             }
             remove(tmp_path); Message(ICON_ERROR, "Failed", "Download error.", 3000);
             Repaint(); return;
-        } by += 110;
+        }
     }
     if (y >= sys_height - 110) { 
         FlashArea(m, sys_height - 110, sys_width - (m * 2), 90);
