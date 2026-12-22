@@ -7,7 +7,7 @@ An OPDS catalog client built in C for PocketBook e-readers. It connects to one O
 * **E-Ink Optimized UI:** Built with `libinkview`. Includes visual touch feedback (screen inversion) for button presses and interactions.
 * **Native Dark Mode Support:** Seamlessly integrates with PocketBook's system-wide Dark Mode (Firmware 6.8+). Book covers are intelligently processed so they retain their original colors while the rest of the interface inverts perfectly.
 * **One Server, No Menus:** The app starts with the newest books. The catalog's other categories (authors, title, series, tags, ...) are tabs above the book list; *More* lists all of them. On first start it asks for the server address; later you find it under *Settings* at the top level of the catalog.
-* **Customizable Layout:** Adjust the catalog view to display between 4 and 10 rows per page in the settings. Fonts, thumbnails, and touch targets scale dynamically.
+* **Customizable Layout:** Adjust the catalog view to display between 4 and 10 books per page in the settings. Plain lists such as authors are always denser. Fonts, thumbnails, and touch targets scale dynamically.
 * **Configuration File:** Settings are stored as text in `/mnt/ext1/applications/OPDSClient/opds_client.cfg`. The server list of v1.0 is migrated automatically: the app keeps the server with "calibre" in its name or address, otherwise the first one with a login, otherwise the first one. The old file is kept as `opds_client_old.cfg`.
 * **Embedded Assets:** Icons are compiled directly into the binary, requiring no external image files for the base UI. Line-art icons smoothly adapt to Dark Mode.
 * **Cache Management:** Maintains a 20MB cache limit for downloaded cover images. The app automatically deletes the oldest thumbnails when this limit is reached.
@@ -15,6 +15,7 @@ An OPDS catalog client built in C for PocketBook e-readers. It connects to one O
 * **Continuous Pagination:** Tracks page numbers across server batches to provide a seamless browsing experience.
 * **Network Handling:** Uses connection reuse, automatically resolves relative URLs, and implements 30-second timeouts to handle unresponsive servers without freezing the device.
 * **Downloads:** Books are downloaded directly to the device's `Downloads` folder, with a progress bar that does not flash the screen.
+* **On-Device Mark:** Books that are already on the reader have a check mark in the list. The app recognises its own downloads by address (`downloaded_books.txt` in the app folder) and all other books by title and author in the PocketBook library. Deleted files lose the mark.
 * **Library Integration:** After each download the app runs the firmware's `scanner.app` in the background, so the book appears in the PocketBook library. The scan also completes if you close the app.
 
 ---

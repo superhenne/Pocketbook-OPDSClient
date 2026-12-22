@@ -65,12 +65,12 @@ static int view_y = 0;
 static int view_w = 0;
 static int view_h = 0;
 
+static int TabBarHeight();
 void SetTextFont(int size, int color);
 void DrawButton(int x, int y, int w, int h, const char *text, int is_dark);
 void Repaint();
 void LoadCatalog(const char *url);
 void GoBackInHierarchy();
-static int TabBarHeight();
 void FetchThumbnailsForPage();
 void ManageImageCache(); 
 void JIT_DecodePageThumbnails(); 
@@ -161,8 +161,18 @@ void DrawSmartBitmap(int x, int y, int w, int h, ibitmap *bmp, int flags, int pr
 }
 
 // Calculates the requested rows for the active server dynamically
+// Books need room for their cover. Plain lists (authors, series, ...) are denser.
+static int IsBookList() {
+    for (int i = 0; i < entry_count; i++) if (current_entries[i].is_book) return 1;
+    return 0;
+}
+
 int GetCatalogRows() {
-    return server.catalog_rows;
+    if (IsBookList()) return server.catalog_rows;
+    int list_start_y = sys_height / 14 + TabBarHeight() + sys_height / 60;
+    int list_end_y = sys_height - sys_height / 13 - 10 - 55;
+    int rows = (list_end_y - list_start_y) / (sys_height / 24);
+    return rows > server.catalog_rows ? rows : server.catalog_rows;
 }
 
 // --- NEW: Centralized Visual Feedback Helper ---
@@ -270,60 +280,40 @@ ibitmap* LoadCoverSTB(const char *path) {
 }
 
 // --- Download Progress ---
-// Drawn inside the tapped download button. The frame is drawn once; after that only
-// the newly filled part of the bar and the number are sent to the screen. Everything
-// is pure black on white, so the display can use its fast mode that does not flash.
-static int dl_x, dl_y, dl_w, dl_h, dl_filled, dl_percent;
-static long long dl_last_ms;
-
-static long long NowMs() {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
-}
+// Drawn inside the tapped download button. E-ink flickers when something is erased, so
+// after the first drawing the bar only grows: in 10 steps, black on white, and without a
+// number that would have to be wiped each time.
+#define PROGRESS_STEPS 10
+static int dl_x, dl_y, dl_w, dl_h, dl_step;
 
 void BeginDownloadProgress(int x, int y, int w, int h) {
-    dl_x = x; dl_y = y; dl_w = w; dl_h = h;
-    dl_filled = 0; dl_percent = 0;
-    dl_last_ms = NowMs();
+    dl_x = x; dl_y = y; dl_w = w; dl_h = h; dl_step = 0;
 
     FillArea(x, y, w, h, 0xFFFFFF);
     DrawRect(x, y, w, h, 0x000000);
     SetTextFont(36, 0x000000);
-    DrawTextRect(x + 20, y + 10, w / 2, 40, "Downloading...", ALIGN_LEFT);
+    DrawTextRect(x + 20, y + 10, w - 40, 40, "Downloading...", ALIGN_CENTER);
     DrawRect(x + 20, y + h - 30, w - 40, 18, 0x000000);
     PartialUpdate(x, y, w, h);
 }
 
 void ShowDownloadProgress(long long total, long long current) {
-    long long now = NowMs();
-    if (current <= 0 || now - dl_last_ms < 700) return;
+    static struct timespec last;
+    if (total <= 0) return; // The server did not announce the size
+    int step = (int)(current * PROGRESS_STEPS / total);
+    if (step <= dl_step || step >= PROGRESS_STEPS) return; // The last step is the "Saved" button
 
-    char buf[32];
-    if (total > 0) {
-        int percent = (int)((current * 100) / total);
-        if (percent < dl_percent + 5 && percent < 100) return;
-        if (percent == dl_percent) return;
-        dl_percent = percent;
-        snprintf(buf, sizeof(buf), "%d%%", percent);
+    // Fast downloads skip steps instead of queueing screen updates
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (dl_step > 0 && (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 < 1000) return;
+    last = now;
 
-        int bar_x = dl_x + 22, bar_y = dl_y + dl_h - 28, bar_w = dl_w - 44;
-        int fill = (int)((long long)bar_w * percent / 100);
-        FillArea(bar_x + dl_filled, bar_y, fill - dl_filled, 14, 0x000000);
-        PartialUpdateBW(bar_x + dl_filled, bar_y, fill - dl_filled, 14);
-        dl_filled = fill;
-    } else {
-        // The server did not announce the size
-        if (now - dl_last_ms < 2000) return;
-        snprintf(buf, sizeof(buf), "%.1f MB", current / 1048576.0);
-    }
-    dl_last_ms = now;
-
-    int text_w = 200, text_x = dl_x + dl_w - 20 - text_w;
-    FillArea(text_x, dl_y + 10, text_w, 44, 0xFFFFFF);
-    SetTextFont(36, 0x000000);
-    DrawTextRect(text_x, dl_y + 10, text_w, 40, buf, ALIGN_RIGHT);
-    PartialUpdateBW(text_x, dl_y + 10, text_w, 44);
+    int bar_x = dl_x + 22, bar_w = dl_w - 44;
+    int from = bar_w * dl_step / PROGRESS_STEPS, to = bar_w * step / PROGRESS_STEPS;
+    dl_step = step;
+    FillArea(bar_x + from, dl_y + dl_h - 28, to - from, 14, 0x000000);
+    PartialUpdateBW(bar_x + from, dl_y + dl_h - 28, to - from, 14);
 }
 
 int CheckDownloadCancel() { return 0; }
@@ -841,6 +831,7 @@ void OpenCatalogRoot() {
     root_search_url[0] = '\0';
 
     if (FetchEntries(server.url) != 0) { Repaint(); return; }
+    LoadDeviceBooks();
 
     // Book lists do not always repeat the search address
     strcpy(root_search_url, current_search_url);
@@ -1092,6 +1083,17 @@ static void DrawHeaderButton(int x, const HeaderLayout *l, const char *text) {
     DrawTextRect(x, l->btn_y + (l->btn_h - size * 5 / 4) / 2, l->btn_w, size * 5 / 4, text, ALIGN_CENTER);
 }
 
+// White check mark on a black square: this book is already on the reader
+static void DrawOnDeviceMark(int x, int y, int size) {
+    FillArea(x, y, size, size, 0x000000);
+    int thick = size / 8 + 1, x0 = x + size * 2 / 10, y0 = y + size * 5 / 10;
+    int x1 = x + size * 4 / 10, y1 = y + size * 7 / 10, x2 = x + size * 8 / 10;
+    for (int px = x0; px < x2; px++) {
+        int py = (px < x1) ? y0 + (px - x0) : y1 - (px - x1);
+        FillArea(px, py - thick / 2, 2, thick, 0xFFFFFF);
+    }
+}
+
 void DrawBrowsingView() {
     int is_dark = IsDarkMode();
     int top_bg = is_dark ? 0xDDDDDD : 0x000000;
@@ -1143,18 +1145,26 @@ void DrawBrowsingView() {
         if (author_font_size > 32) author_font_size = 32; // Cap the maximum font size
 
         int icon_h = dynamic_row_h - 10, book_w = (int)(icon_h / 1.4); 
-        int text_x = 20 + icon_h + 15, text_w = sys_width - text_x - 20;
+        int book_list = IsBookList();
+        int text_x = book_list ? 20 + icon_h + 15 : 40;
 
         for (int i = start; i < end; i++) {
             if (y + dynamic_row_h > footer_y - 55) break;
             int icon_y = y + 5;
+            int text_w = sys_width - text_x - 20;
+
+            if (current_entries[i].is_book && IsOnDevice(&current_entries[i])) {
+                int size = sys_width / 26;
+                text_w -= size + 20;
+                DrawOnDeviceMark(sys_width - 20 - size, y + (dynamic_row_h - size) / 2, size);
+            }
 
             if (current_entries[i].is_book) {
                 int b_x = 20 + ((icon_h - book_w) / 2);
                 if (server.fetch_thumbs && list_thumbs[i]) DrawSmartBitmap(b_x, icon_y, book_w, icon_h, list_thumbs[i], STRETCH, 1);
                 else if (book_fallback_bmp) DrawSmartBitmap(b_x, icon_y, book_w, icon_h, book_fallback_bmp, STRETCH, 0);
                 else { FillArea(b_x, icon_y, book_w, icon_h, 0xDDDDDD); DrawRect(b_x, icon_y, book_w, icon_h, 0x000000); }
-            } else {
+            } else if (book_list) { // Dense lists have no icons
                 if (folder_icon_bmp) {
                     int folder_w = (icon_h * folder_icon_bmp->width) / folder_icon_bmp->height;
                     int f_x = 20 + ((icon_h - folder_w) / 2); 
@@ -1387,10 +1397,11 @@ void DrawBookDetails() {
     SetClip(0, 0, sys_width, sys_height);
     
     int by = thumb_y + thumb_h + 40;
+    int on_device = IsOnDevice(e);
     for (int i = 0; i < e->format_count; i++) {
-        char b[96];
+        char b[128];
         if (i == saved_format) snprintf(b, sizeof(b), "Saved to library");
-        else snprintf(b, sizeof(b), "Download %s", e->formats[i].label);
+        else snprintf(b, sizeof(b), on_device ? "Already on device - download %s again" : "Download %s", e->formats[i].label);
         DrawButton(m, by, sys_width - (m * 2), 90, b, 0); by += 110;
     }
     DrawButton(m, sys_height - 110, sys_width - (m * 2), 90, "Back", 1); 
@@ -1422,6 +1433,7 @@ void HandleBookDetailsTouch(int x, int y) {
                 char final_path[MAX_STR_LEN]; snprintf(final_path, sizeof(final_path), "%s%s", BOOKS_DIR, server_fname);
                 if (rename(tmp_path, final_path) == 0) {
                     AddBookToLibrary(final_path);
+                    RememberDownload(e->formats[i].url, final_path);
                     saved_format = i;
                     DrawButton(m, by, sys_width - (m * 2), 90, "Saved to library", 0);
                     PartialUpdate(m, by, sys_width - (m * 2), 90);

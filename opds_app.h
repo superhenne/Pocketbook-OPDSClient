@@ -98,4 +98,9 @@ void LoadSettings();
 void AddBookToLibrary(const char *path);
 int HandleScanArgument(int argc, char *argv[]);
 
+// ondevice.c
+void LoadDeviceBooks();
+void RememberDownload(const char *url, const char *path);
+int IsOnDevice(const OPDSEntry *e);
+
 #endif
