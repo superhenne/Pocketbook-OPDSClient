@@ -122,6 +122,31 @@ static size_t HeaderCallback(char *buffer, size_t size, size_t nitems, void *use
     return numbytes;
 }
 
+// Runs the request with Basic login, or with Digest if the server asks for it. Calibre's
+// own server uses Digest unless it runs with SSL. Basic comes first because Calibre-Web
+// with guest access never asks for a login. The working method is kept for the next
+// request. A refused login has no body here because of CURLOPT_FAILONERROR, so
+// repeating the request cannot mix up the output.
+static CURLcode PerformWithAuth(CURL *curl) {
+    static long method = CURLAUTH_BASIC;
+    curl_easy_setopt(curl, CURLOPT_HTTPAUTH, method);
+    CURLcode res = curl_easy_perform(curl);
+
+    long status = 0, offered = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(curl, CURLINFO_HTTPAUTH_AVAIL, &offered);
+    long other = (method == CURLAUTH_BASIC) ? CURLAUTH_DIGEST : CURLAUTH_BASIC;
+    int refused = (status == 401 && (offered & other)) ||
+                  (status == 400 && method == CURLAUTH_BASIC); // Calibre's answer to Basic
+    if (res != CURLE_OK && refused) {
+        LogDebug("Login refused, trying the other method.");
+        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, other);
+        res = curl_easy_perform(curl);
+        if (res == CURLE_OK) method = other;
+    }
+    return res;
+}
+
 int FetchFeed(const char *url, const char *user, const char *pass, struct MemoryStruct *chunk) {
     CURL *curl;
     CURLcode res;
@@ -157,12 +182,11 @@ int FetchFeed(const char *url, const char *user, const char *pass, struct Memory
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, NULL);
 
     if (user && pass && strlen(user) > 0) {
-        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
-        char auth[512]; snprintf(auth, sizeof(auth), "%s:%s", user, pass);
-        curl_easy_setopt(curl, CURLOPT_USERPWD, auth);
+        curl_easy_setopt(curl, CURLOPT_USERNAME, user);
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, pass);
     }
 
-    res = curl_easy_perform(curl);
+    res = PerformWithAuth(curl);
     curl_easy_cleanup(curl);
     LogDebug("================ NETWORK REQUEST END ================");
 
@@ -218,12 +242,11 @@ int DownloadBook(const char *url, const char *filepath, char *server_fname, cons
     }
 
     if (user && pass && strlen(user) > 0) {
-        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
-        char auth[512]; snprintf(auth, sizeof(auth), "%s:%s", user, pass);
-        curl_easy_setopt(curl, CURLOPT_USERPWD, auth);
+        curl_easy_setopt(curl, CURLOPT_USERNAME, user);
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, pass);
     }
 
-    res = curl_easy_perform(curl);
+    res = PerformWithAuth(curl);
     curl_easy_cleanup(curl);
     fclose(fp);
     LogDebug("================ DOWNLOAD REQUEST END ================");
@@ -261,12 +284,11 @@ int DownloadImage(const char *url, const char *filepath, const char *user, const
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
     if (user && pass && strlen(user) > 0) {
-        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
-        char auth[512]; snprintf(auth, sizeof(auth), "%s:%s", user, pass);
-        curl_easy_setopt(curl, CURLOPT_USERPWD, auth);
+        curl_easy_setopt(curl, CURLOPT_USERNAME, user);
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, pass);
     }
 
-    res = curl_easy_perform(curl);
+    res = PerformWithAuth(curl);
     curl_easy_cleanup(curl);
     fclose(fp);
 
