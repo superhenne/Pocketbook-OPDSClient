@@ -1185,7 +1185,8 @@ static void DrawUnreadSwitch(const HeaderLayout *l) {
     int half = l->filter_w / 2, active_x = l->filter_x + (server.unread_only ? half : 0);
     DrawHeaderCell(l->filter_x, half, l, "All", server.unread_only ? 0xDDDDDD : 0xFFFFFF);
     DrawHeaderCell(l->filter_x + half, half, l, "Unread", server.unread_only ? 0xFFFFFF : 0xDDDDDD);
-    FillArea(active_x, l->btn_y + l->btn_h - 8, half, 8, 0x000000);
+    // White all around the line, otherwise it blends into the black header
+    FillArea(active_x + 14, l->btn_y + l->btn_h - 18, half - 28, 8, 0x000000);
 }
 
 void DrawBrowsingView() {
