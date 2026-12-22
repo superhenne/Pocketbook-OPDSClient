@@ -62,6 +62,8 @@ void Repaint() {
     FullUpdate();
 }
 
+#define DEFAULT_STATUS_COLUMN "cp_status" // As suggested by calibre-crosspoint-sync
+
 static void ClampRows() {
     if (server.catalog_rows < 4) server.catalog_rows = 4;
     if (server.catalog_rows > 10) server.catalog_rows = 10;
@@ -85,6 +87,8 @@ void SaveSettings() {
     WriteString(cfg, "pass", server.pass);
     WriteInt(cfg, "fetch_thumbs", server.fetch_thumbs);
     WriteInt(cfg, "catalog_rows", server.catalog_rows);
+    WriteString(cfg, "status_column", server.status_column);
+    WriteInt(cfg, "unread_only", server.unread_only);
     SaveConfig(cfg);
     CloseConfig(cfg);
 }
@@ -129,6 +133,7 @@ void LoadSettings() {
     memset(&server, 0, sizeof(server));
     server.fetch_thumbs = 1;
     server.catalog_rows = 10;
+    strcpy(server.status_column, DEFAULT_STATUS_COLUMN);
 
     if (access(CFG_FILE, F_OK) != 0) return;
     iconfig *cfg = OpenConfig(CFG_FILE, NULL);
@@ -137,6 +142,9 @@ void LoadSettings() {
     int migrated = 0;
     if (ReadInt(cfg, "server_count", -1) >= 0) migrated = ReadBestOldServer(cfg);
     else ReadServer(cfg, "", &server);
+    const char *column = ReadString(cfg, "status_column", "");
+    snprintf(server.status_column, sizeof(server.status_column), "%s", column[0] ? column : DEFAULT_STATUS_COLUMN);
+    server.unread_only = ReadInt(cfg, "unread_only", 0);
     CloseConfig(cfg);
     ClampRows();
 

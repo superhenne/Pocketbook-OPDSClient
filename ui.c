@@ -52,6 +52,7 @@ static int active_tab = 0;
 static int start_tab = -1; // Tab shown at startup, -1 = the start page itself
 static char root_search_url[MAX_STR_LEN] = {0};
 static int root_is_opensearch = 0;
+static int can_filter = 0; // Calibre's own server: offer "All | Unread"
 
 
 extern void LogDebug(const char *msg);
@@ -704,6 +705,36 @@ static void ShortenFeedTitle() {
     memmove(current_feed_title, last, strlen(last) + 1);
 }
 
+// Parses a feed, frees it, and appends its entries to current_entries
+static void AddFeed(char *xml, const char *url) {
+    int first = entry_count;
+    ParseOPDSFeed(xml, url);
+    free(xml);
+
+    StripHTML(current_feed_title);
+    ShortenFeedTitle();
+    int is_start_page = strcmp(url, server.url) == 0;
+    int filter = server.unread_only && can_filter;
+    int kept = first;
+    for (int i = first; i < entry_count; i++) {
+        OPDSEntry *e = &current_entries[i];
+        if (filter && IsReadBook(e)) continue;
+        StripHTML(e->title);
+        if (is_start_page && !e->is_book) {
+            const char *name = WithoutBy(e->title);
+            memmove(e->title, name, strlen(name) + 1);
+        }
+        StripHTML(e->author);
+        StripHTML(e->summary);
+        SeparateTags(e->summary); 
+        if (kept != i) current_entries[kept] = *e;
+        kept++;
+    }
+    memset(&current_entries[kept], 0, sizeof(OPDSEntry) * (entry_count - kept));
+    entry_count = kept;
+    if (filter) total_results = 0; // Counts the hidden books, too
+}
+
 // Downloads a feed into current_entries without drawing the result
 static int FetchEntries(const char *url) {
     // Remember the target first, so that "Try Again" works after a failure
@@ -739,21 +770,14 @@ static int FetchEntries(const char *url) {
         return -1;
     }
     memset(current_entries, 0, sizeof(OPDSEntry) * MAX_ENTRIES);
-    ParseOPDSFeed(chunk.memory, last_loaded_url);
-    free(chunk.memory);
- 
-    StripHTML(current_feed_title);
-    ShortenFeedTitle();
-    int is_start_page = strcmp(last_loaded_url, server.url) == 0;
-    for (int i = 0; i < entry_count; i++) {
-        StripHTML(current_entries[i].title);
-        if (is_start_page && !current_entries[i].is_book) {
-            const char *name = WithoutBy(current_entries[i].title);
-            memmove(current_entries[i].title, name, strlen(name) + 1);
-        }
-        StripHTML(current_entries[i].author);
-        StripHTML(current_entries[i].summary);
-        SeparateTags(current_entries[i].summary); 
+    AddFeed(chunk.memory, last_loaded_url);
+
+    // The filter can leave (almost) nothing of a batch: fill up at least one screen
+    while (server.unread_only && can_filter && next_page_url[0] && entry_count < server.catalog_rows) {
+        char next[MAX_STR_LEN];
+        strcpy(next, next_page_url);
+        if (FetchFeed(next, server.user, server.pass, &chunk) != 0) break;
+        AddFeed(chunk.memory, next);
     }
     load_state = 0;
     return 0;
@@ -855,6 +879,31 @@ static int BuildTabs() {
     return has_newest;
 }
 
+static char filter_url[MAX_STR_LEN];
+
+static void EnableUnreadFilter(const char *catalog_url) {
+    if (catalog_url != filter_url) snprintf(filter_url, sizeof(filter_url), "%s", catalog_url);
+    server.unread_only = (LoadReadBooks(filter_url) == 0);
+    if (!server.unread_only) {
+        Message(ICON_INFORMATION, "No reading status", "Calibre did not return the reading status. Please check the column name in the settings.", 4000);
+    }
+}
+
+static void SetUnreadOnly(int on) {
+    if (on == server.unread_only) return;
+    if (on && EnsureNetwork() != 0) { Repaint(); return; }
+    if (on) EnableUnreadFilter(filter_url);
+    else server.unread_only = 0;
+    if (on != server.unread_only) { Repaint(); return; }
+    SaveSettings();
+
+    // Reload the current list from its first page
+    char url[MAX_STR_LEN];
+    strcpy(url, page_stack_ptr > 0 ? page_stack[0] : last_loaded_url);
+    page_stack_ptr = 0; current_global_offset = 0; return_to_last_page = 0; jump_target_page = -1;
+    LoadCatalog(url);
+}
+
 // Reads the server's start page and opens the newest books
 void OpenCatalogRoot() {
     strncpy(current_host, server.url, MAX_STR_LEN - 1);
@@ -869,6 +918,14 @@ void OpenCatalogRoot() {
     // Book lists do not always repeat the search address
     strcpy(root_search_url, current_search_url);
     root_is_opensearch = is_opensearch_url;
+
+    can_filter = 0;
+    for (int i = 0; i < entry_count && !can_filter; i++) {
+        if (!strstr(current_entries[i].nav_url, "/opds/navcatalog/")) continue;
+        can_filter = 1;
+        if (server.unread_only) EnableUnreadFilter(current_entries[i].nav_url);
+        else snprintf(filter_url, sizeof(filter_url), "%s", current_entries[i].nav_url);
+    }
 
     if (BuildTabs()) { start_tab = 0; OpenTab(0); return; }
     if (tab_count > 0 && strcmp(tabs[tab_count - 1].url, server.url) == 0) active_tab = start_tab = tab_count - 1;
@@ -1001,19 +1058,19 @@ void DrawSettings() {
     SetTextFont(48, 0x000000); 
     DrawTextRect(0, gap, sys_width, 60, "Calibre Server", ALIGN_CENTER);
 
-    const char *labels[] = {"URL:", "User:", "Password:", "Covers:", "Rows:"};
-    char *vals[] = {temp_server.url, temp_server.user, temp_server.pass};
+    const char *labels[] = {"URL:", "User:", "Password:", "Read status:", "Covers:", "Rows:"};
+    char *vals[] = {temp_server.url, temp_server.user, temp_server.pass, temp_server.status_column};
     
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         int text_y = y + (row_h / 2) - 20;
         SetTextFont(36, 0x000000); 
         DrawTextRect(20, text_y, box_x - 30, 40, labels[i], ALIGN_LEFT); 
-        if (i < 3) {
+        if (i < 4) {
             char masked[MAX_STR_LEN] = {0};
             if (i == 2) memset(masked, '*', strlen(vals[i]));
             DrawRect(box_x, y, box_w, row_h, 0x000000);
             DrawTextRect(box_x + 15, text_y, box_w - 30, 40, i == 2 ? masked : vals[i], ALIGN_LEFT | DOTS);
-        } else if (i == 3) {
+        } else if (i == 4) {
             DrawRect(box_x, text_y, 40, 40, 0x000000);
             if (temp_server.fetch_thumbs) FillArea(box_x + 5, text_y + 5, 30, 30, 0x000000); 
         } else {
@@ -1058,12 +1115,12 @@ void HandleSettingsTouch(int x, int y) {
     int gap, row_h, box_x, box_w, ly;
     SettingsLayout(&gap, &row_h, &box_x, &box_w, &ly);
 
-    const char *titles[] = {"URL", "User", "Password"};
-    char *vals[] = {temp_server.url, temp_server.user, temp_server.pass};
-    for (int i = 0; i < 3; i++) {
+    const char *titles[] = {"URL", "User", "Password", "Calibre column with reading status"};
+    char *vals[] = {temp_server.url, temp_server.user, temp_server.pass, temp_server.status_column};
+    for (int i = 0; i < 4; i++) {
         if (y >= ly && y <= ly + row_h) {
             FlashArea(box_x, ly, box_w, row_h);
-            OpenKeyboard(titles[i], vals[i], MAX_STR_LEN - 1, 0, KbdCallback);
+            OpenKeyboard(titles[i], vals[i], i == 3 ? (int)sizeof(temp_server.status_column) - 1 : MAX_STR_LEN - 1, 0, KbdCallback);
             return;
         }
         ly += row_h + gap;
@@ -1091,9 +1148,9 @@ void HandleSettingsTouch(int x, int y) {
 }
 
 // --- Catalog Header ---
-// [Exit|Back]  title  [Search] [Settings|Home]
+// [Exit|Back]  title  [All|Unread] [Search] [Settings|Home]
 // The first option of each pair is shown at the top level of the catalog.
-typedef struct { int btn_w, btn_h, btn_y, left_x, search_x, right_x, title_x, title_w; } HeaderLayout;
+typedef struct { int btn_w, btn_h, btn_y, left_x, search_x, right_x, title_x, title_w, filter_x, filter_w; } HeaderLayout;
 
 static HeaderLayout GetHeaderLayout() {
     HeaderLayout l;
@@ -1103,17 +1160,32 @@ static HeaderLayout GetHeaderLayout() {
     l.right_x = sys_width - l.btn_w - 10;
     l.search_x = l.right_x - l.btn_w - 10;
     l.title_x = l.left_x + l.btn_w + 20;
-    l.title_w = l.search_x - l.title_x - 20;
+    l.filter_w = can_filter ? sys_width * 2 / 9 : 0;
+    l.filter_x = l.search_x - l.filter_w - 10;
+    l.title_w = l.filter_x - l.title_x - 10;
     return l;
 }
 
-static void DrawHeaderButton(int x, const HeaderLayout *l, const char *text) {
+static void DrawHeaderCell(int x, int w, const HeaderLayout *l, const char *text, int color) {
     int size = sys_width / 42;
     if (size < 18) size = 18;
-    FillArea(x, l->btn_y, l->btn_w, l->btn_h, 0xDDDDDD);
-    DrawRect(x, l->btn_y, l->btn_w, l->btn_h, 0x000000);
+    FillArea(x, l->btn_y, w, l->btn_h, color);
+    DrawRect(x, l->btn_y, w, l->btn_h, 0x000000);
     SetTextFont(size, 0x000000);
-    DrawTextRect(x, l->btn_y + (l->btn_h - size * 5 / 4) / 2, l->btn_w, size * 5 / 4, text, ALIGN_CENTER);
+    DrawTextRect(x, l->btn_y + (l->btn_h - size * 5 / 4) / 2, w, size * 5 / 4, text, ALIGN_CENTER);
+}
+
+static void DrawHeaderButton(int x, const HeaderLayout *l, const char *text) {
+    DrawHeaderCell(x, l->btn_w, l, text, 0xDDDDDD);
+}
+
+// Two halves like the category tabs: the active one is white and underlined
+static void DrawUnreadSwitch(const HeaderLayout *l) {
+    if (!can_filter) return;
+    int half = l->filter_w / 2, active_x = l->filter_x + (server.unread_only ? half : 0);
+    DrawHeaderCell(l->filter_x, half, l, "All", server.unread_only ? 0xDDDDDD : 0xFFFFFF);
+    DrawHeaderCell(l->filter_x + half, half, l, "Unread", server.unread_only ? 0xFFFFFF : 0xDDDDDD);
+    FillArea(active_x, l->btn_y + l->btn_h - 8, half, 8, 0x000000);
 }
 
 void DrawBrowsingView() {
@@ -1133,6 +1205,7 @@ void DrawBrowsingView() {
     DrawTextRect(l.title_x, (hh / 2) - 22, l.title_w, 44, current_feed_title[0] ? current_feed_title : "Calibre", ALIGN_CENTER | DOTS);
 
     DrawHeaderButton(l.left_x, &l, at_root ? "Exit" : "Back");
+    DrawUnreadSwitch(&l);
     DrawHeaderButton(l.search_x, &l, "Search");
     DrawHeaderButton(l.right_x, &l, at_root ? "Settings" : "Home");
     DrawTabBar();
@@ -1313,6 +1386,12 @@ void HandleBrowsingTouch(int x, int y) {
             FlashArea(l.search_x, l.btn_y, l.btn_w, l.btn_h);
             memset(search_input_buffer, 0, sizeof(search_input_buffer));
             OpenKeyboard("Search Catalog:", search_input_buffer, 255, 0, PerformSearch);
+        } else if (can_filter && x >= l.filter_x && x < l.filter_x + l.filter_w) {
+            int right = (x >= l.filter_x + l.filter_w / 2);
+            if (right != server.unread_only) {
+                FlashArea(l.filter_x + right * (l.filter_w / 2), l.btn_y, l.filter_w / 2, l.btn_h);
+                SetUnreadOnly(right);
+            }
         } else if (x >= l.right_x) { 
             FlashArea(l.right_x, l.btn_y, l.btn_w, l.btn_h);
             if (at_root) OpenSettings();

@@ -16,6 +16,8 @@ An OPDS catalog client built in C for PocketBook e-readers. It connects to one O
 * **Network Handling:** Uses connection reuse, automatically resolves relative URLs, and implements 30-second timeouts to handle unresponsive servers without freezing the device.
 * **Downloads:** Books are downloaded directly to the device's `Downloads` folder, with a progress bar that does not flash the screen.
 * **On-Device Mark:** Books that are already on the reader have a check mark in the list. The app recognises its own downloads by address (`downloaded_books.txt` in the app folder) and all other books by title and author in the PocketBook library. Deleted files lose the mark.
+* **All / Unread:** With Calibre's own content server, a switch in the header hides finished books in every list. A book is finished if the custom column `cp_status` contains `Finished`, as filled by the [CrossPoint Sync plugin](https://github.com/dankatri/calibre-crosspoint-sync-plugin). The column name can be changed in the settings (*Read status*).
+* **Login:** Basic and Digest, so user accounts on Calibre's own server work.
 * **Library Integration:** After each download the app runs the firmware's `scanner.app` in the background, so the book appears in the PocketBook library. The scan also completes if you close the app.
 
 ---

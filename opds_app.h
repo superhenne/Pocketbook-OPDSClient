@@ -38,6 +38,8 @@ typedef struct {
     char pass[MAX_STR_LEN];
     int fetch_thumbs; 
     int catalog_rows;
+    char status_column[64]; // Calibre column with the reading status
+    int unread_only;
 } OPDSServer;
 
 typedef struct {
@@ -102,5 +104,11 @@ int HandleScanArgument(int argc, char *argv[]);
 void LoadDeviceBooks();
 void RememberDownload(const char *url, const char *path);
 int IsOnDevice(const OPDSEntry *e);
+
+// readfilter.c
+int LoadReadBooks(const char *catalog_url);
+int IsReadBook(const OPDSEntry *e);
+
+void URLEncode(const char *src, char *dest);
 
 #endif
